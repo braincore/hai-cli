@@ -488,7 +488,7 @@ pub async fn sync_down(
 
     outln!(io, "Syncing {} entries...", entries.len());
 
-    let _ = sync_down_entries(
+    let (_, failed) = sync_down_entries_inner(
         io,
         asset_blob_cache,
         asset_keyring,
@@ -501,10 +501,19 @@ pub async fn sync_down(
     )
     .await;
 
-    //
-    // Write updated .haisync after successful sync
-    //
-    if let Some(cursor) = latest_cursor {
+    // Write updated .haisync after sync. Only advance the cursor if every
+    // entry succeeded so failed entries can be retried later.
+    if failed > 0 {
+        warnln!(
+            io,
+            "{} entries failed to sync. Not advancing sync cursor; re-run to retry.",
+            failed
+        );
+        if haisync_state.cursor.is_some() {
+            // Skip writing sync state since cursor isn't changing.
+            return Err(format!("error: {} entries failed to sync", failed));
+        }
+    } else if let Some(cursor) = latest_cursor {
         haisync_state.cursor = Some(cursor);
     }
     if let Err(e) = haisync_state.write_to_dir(&sync_root) {
@@ -948,12 +957,47 @@ pub async fn sync_down_entries(
     sync_source: AssetSyncSource,
     persist: Option<(&str, &str)>, // (folder_prefix, target_path)
     max_concurrent_downloads: Option<usize>,
-    #[allow(unused_variables)] debug: bool,
+    debug: bool,
 ) -> Vec<(
     AssetSourceMinimal,
     Option<tempfile::NamedTempFile>,
     Option<tempfile::NamedTempFile>,
 )> {
+    sync_down_entries_inner(
+        io,
+        asset_blob_cache,
+        asset_keyring,
+        api_client,
+        recipient,
+        sync_source,
+        persist,
+        max_concurrent_downloads,
+        debug,
+    )
+    .await
+    .0
+}
+
+/// Like `sync_down_entries` but also returns the number of entries that
+/// failed (errored or panicked).
+async fn sync_down_entries_inner(
+    io: &Io,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    asset_keyring: Arc<Mutex<AssetKeyring>>,
+    api_client: &HaiClient,
+    recipient: Option<KeyRecipient>,
+    sync_source: AssetSyncSource,
+    persist: Option<(&str, &str)>, // (folder_prefix, target_path)
+    max_concurrent_downloads: Option<usize>,
+    #[allow(unused_variables)] debug: bool,
+) -> (
+    Vec<(
+        AssetSourceMinimal,
+        Option<tempfile::NamedTempFile>,
+        Option<tempfile::NamedTempFile>,
+    )>,
+    usize,
+) {
     let max_concurrent_downloads = max_concurrent_downloads.unwrap_or(10);
     let sources = match sync_source {
         AssetSyncSource::AssetEntry(entries) => {
@@ -1420,6 +1464,7 @@ pub async fn sync_down_entries(
 
     // Wait for all downloads to complete
     let mut result = vec![];
+    let mut failed = 0;
     for handle in join_all(handles).await {
         match handle {
             Ok(inner_result) => match inner_result {
@@ -1427,17 +1472,19 @@ pub async fn sync_down_entries(
                     result.push((source, data_temp_file_opt, metadata_temp_file_opt));
                 }
                 Err(e) => {
+                    failed += 1;
                     errorln!(io, "Download task failed: {}", e);
                 }
             },
             Err(e) => {
                 // Handle the case where the task panicked
+                failed += 1;
                 errorln!(io, "Download task panicked: {}", e);
             }
         }
     }
 
-    result
+    (result, failed)
 }
 
 /// Sets universal xattrs for an asset file.
