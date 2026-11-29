@@ -2412,6 +2412,53 @@ async fn resolve_stale_rev(
     }
 }
 
+/// Inserts ` (n)` before the file extension: `a (fork).md` -> `a (fork) (2).md`.
+fn with_numbered_suffix(base: &str, n: usize) -> String {
+    match base.rfind('.') {
+        Some(pos) if pos > 0 => format!("{} ({}){}", &base[..pos], n, &base[pos..]),
+        _ => format!("{} ({})", base, n),
+    }
+}
+
+/// Last resort for a fork whose name can't be used locally: move it remotely
+/// to `<orig_parent><fork_base with " (n)">` for the first `n` that's free
+/// locally and accepted by the server.
+async fn move_fork_to_free_name(
+    api_client: &HaiClient,
+    local_dir: &Path,
+    orig_parent: &str,
+    fork_base: &str,
+    fork_name: &str,
+) -> Result<AssetEntry, String> {
+    use crate::api::types::asset::AssetMoveArg;
+    let mut last_err = None;
+    for n in 2..=20 {
+        let candidate_base = with_numbered_suffix(fork_base, n);
+        if local_dir.join(&candidate_base).exists() {
+            continue;
+        }
+        let target_name = format!("{}{}", orig_parent, candidate_base);
+        tracing::debug!(%fork_name, %target_name, "sync_up: moving fork to free name");
+        match api_client
+            .asset_move(AssetMoveArg {
+                source_name: fork_name.to_string(),
+                target_name,
+            })
+            .await
+        {
+            Ok(res) => return Ok(res.entry),
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    Err(format!(
+        "forked to '{}' but couldn't find a free name for it locally; local file left in place{}",
+        fork_name,
+        last_err
+            .map(|e| format!(" (last error: {})", e))
+            .unwrap_or_default()
+    ))
+}
+
 /// Splits an asset name into: parent prefix (+ trailing `/`) and basename.
 fn split_asset_name_at_basename(name: &str) -> (&str, &str) {
     match name.rfind('/') {
@@ -2456,25 +2503,48 @@ async fn finish_fork(
         fork_name
     );
 
-    let (orig_parent, _) = split_asset_name_at_basename(original_name);
-    let (fork_parent, fork_base) = split_asset_name_at_basename(&fork_name);
-    if orig_parent != fork_parent {
-        return fail(format!(
-            "forked to '{}' outside of '{}'; local file left in place",
-            fork_name, orig_parent
-        ));
-    }
     let Some(local_dir) = Path::new(file_path).parent() else {
         return fail("cannot determine local directory".to_string());
     };
+    let (orig_parent, _) = split_asset_name_at_basename(original_name);
+
+    // Normally the fork is a sibling with a server-side-chosen suffix
+    // (typically, timestamp) and the local path is free/available. In the RARE
+    // instance the local path isn't free, move the fork remotely to a free
+    // sibling name to avoid overriding the local file.
+    let (fork_entry, fork_name) = {
+        let (fork_parent, fork_base) = split_asset_name_at_basename(&fork_name);
+        if fork_parent == orig_parent && !local_dir.join(fork_base).exists() {
+            (fork_entry, fork_name.clone())
+        } else {
+            match move_fork_to_free_name(api_client, local_dir, orig_parent, fork_base, &fork_name)
+                .await
+            {
+                Ok(moved_entry) => {
+                    warnln!(
+                        io,
+                        "Fork name '{}' unavailable locally; renamed fork to '{}'.",
+                        fork_name,
+                        moved_entry.name
+                    );
+                    let moved_name = moved_entry.name.clone();
+                    (moved_entry, moved_name)
+                }
+                Err(e) => return fail(e),
+            }
+        }
+    };
+    let fail = |msg: String| SyncUpResult {
+        file_path: file_path.to_string(),
+        asset_name: fork_name.clone(),
+        action: action.clone(),
+        success: false,
+        error: Some(msg),
+        dry_run: false,
+    };
+    let (fork_parent, fork_base) = split_asset_name_at_basename(&fork_name);
     let fork_path = local_dir.join(fork_base);
     let fork_path_str = fork_path.to_string_lossy().to_string();
-    if fork_path.exists() {
-        return fail(format!(
-            "forked to '{}' but '{}' already exists locally; local file left in place",
-            fork_name, fork_path_str
-        ));
-    }
     if let Err(e) = tokio::fs::rename(file_path, &fork_path).await {
         return fail(format!(
             "forked to '{}' but failed to rename local file: {}",
