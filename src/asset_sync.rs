@@ -518,7 +518,13 @@ pub async fn sync_down(
 }
 
 enum LocalAssetFileChangeStatus {
-    Unchanged(String), // local file hash
+    /// (local-file-hash, server-blob-hash @ last sync)
+    ///
+    /// The local-file-hash is always the hash of the unencrypted local file
+    /// content. The server-blob-hash is the hash of the ciphertext for
+    /// encrypted assets; it's stored so it can be compared against the latest
+    /// server-blob-hash to detect changes.
+    Unchanged(String, Option<String>),
     /// Caller's responsibility to reassign xattr and decide if changed.
     XattrLost(String), // local file hash
     DataChanged(String), // local file hash
@@ -535,9 +541,9 @@ async fn is_local_asset_file_changed_using_xattr(
 ) -> Result<LocalAssetFileChangeStatus, String> {
     // Extract stored hash from xattr
     let maybe_encrypted_hash_xattr =
-        xattr_get(file_path, "user.hai.hash").and_then(|bytes| String::from_utf8(bytes).ok());
-    let decrypted_hash_xattr = xattr_get(file_path, "user.hai.decrypted_hash")
-        .and_then(|bytes| String::from_utf8(bytes).ok());
+        xattr_get(file_path, "hash").and_then(|bytes| String::from_utf8(bytes).ok());
+    let decrypted_hash_xattr =
+        xattr_get(file_path, "decrypted_hash").and_then(|bytes| String::from_utf8(bytes).ok());
 
     // Calculate actual file hash to compare to
     let actual_file_hash = match calculate_file_hash(file_path).await {
@@ -551,14 +557,17 @@ async fn is_local_asset_file_changed_using_xattr(
     };
     let actual_file_hash_hex = hex::encode(&actual_file_hash);
 
-    let hash_xattr = match decrypted_hash_xattr.or(maybe_encrypted_hash_xattr) {
+    let hash_xattr = match decrypted_hash_xattr.or(maybe_encrypted_hash_xattr.clone()) {
         Some(hash) => hash,
         None => return Ok(LocalAssetFileChangeStatus::XattrLost(actual_file_hash_hex)),
     };
 
     // Compare hashes
     if actual_file_hash_hex.eq_ignore_ascii_case(&hash_xattr) {
-        Ok(LocalAssetFileChangeStatus::Unchanged(actual_file_hash_hex))
+        Ok(LocalAssetFileChangeStatus::Unchanged(
+            actual_file_hash_hex,
+            maybe_encrypted_hash_xattr,
+        ))
     } else {
         Ok(LocalAssetFileChangeStatus::DataChanged(
             actual_file_hash_hex,
@@ -569,8 +578,9 @@ async fn is_local_asset_file_changed_using_xattr(
 enum LocalAssetFileSyncDownPolicy {
     // Caller should sync data file & xattrs
     Sync,
-    // Caller should only sync xattrs
-    SyncOnlyXattrs,
+    // Caller should only sync xattrs. `decrypted_hash` is set when the local
+    // file is the decrypted form of the server blob and must be preserved.
+    SyncOnlyXattrs { decrypted_hash: Option<Vec<u8>> },
     // Caller needs to do nothing
     AlreadySynced,
     NoSyncDueToLocalChanges,
@@ -591,10 +601,25 @@ async fn decide_local_asset_file_sync_down_policy(
     };
     if let Some(source_hash) = source.asset.hash.as_ref() {
         return Ok(match change_status {
-            LocalAssetFileChangeStatus::Unchanged(file_hash) => {
-                // File unchanged, so we can accept changes from remote
-                if &file_hash == source_hash {
-                    LocalAssetFileSyncDownPolicy::SyncOnlyXattrs
+            LocalAssetFileChangeStatus::Unchanged(file_hash, synced_server_hash) => {
+                // Local file unchanged -> sync down okay
+                if file_hash.eq_ignore_ascii_case(source_hash) {
+                    // Local file is byte-identical to the server blob
+                    // (therefore, must be an unencrypted asset and unchanged).
+                    LocalAssetFileSyncDownPolicy::SyncOnlyXattrs {
+                        decrypted_hash: None,
+                    }
+                } else if synced_server_hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(source_hash))
+                {
+                    // Server blob content is the same one we last synced (hash
+                    // matches). Revision difference due to non-content changes
+                    // (e.g. metadata or ACL op). The local file differs only
+                    // b/c it's the decrypted version.
+                    LocalAssetFileSyncDownPolicy::SyncOnlyXattrs {
+                        decrypted_hash: hex::decode(&file_hash).ok(),
+                    }
                 } else {
                     LocalAssetFileSyncDownPolicy::Sync
                 }
@@ -620,7 +645,7 @@ async fn decide_local_asset_file_sync_down_policy(
     } else {
         // Remote is a deletion (could assert source.op is DELETE)
         return Ok(match change_status {
-            LocalAssetFileChangeStatus::Unchanged(_file_hash) => {
+            LocalAssetFileChangeStatus::Unchanged(_file_hash, _) => {
                 // File unchanged, so we can accept the deletion from remote
                 LocalAssetFileSyncDownPolicy::Sync
             }
@@ -659,33 +684,6 @@ fn fast_forward_entries(entries: Vec<AssetEntry>) -> Vec<AssetEntry> {
         .collect()
 }
 
-/// Extracts the folder prefix from a given prefix string.
-///
-/// Examples:
-/// - "folderA/folderB/abc" -> "folderA/folderB/"
-/// - "folderA/folderB/" -> "folderA/folderB/"
-/// - "folderA/folderB" -> "folderA/"
-/// - "/folderA/folderB/abc" -> "/folderA/folderB/"
-fn get_folder_prefix(prefix: &str) -> String {
-    // If the prefix already ends with a slash, it's already a folder prefix
-    if prefix.ends_with('/') {
-        return prefix.to_string();
-    }
-
-    // Find the last slash in the prefix
-    match prefix.rfind('/') {
-        Some(pos) => {
-            // Include the slash in the result, but make sure we don't add an extra one
-            let folder_prefix = &prefix[..=pos];
-            folder_prefix.to_string()
-        }
-        None => {
-            // No slash found, return empty string (root)
-            String::new()
-        }
-    }
-}
-
 // --
 
 /// Helper function to get file hash either from xattrs or calculating it.
@@ -699,18 +697,17 @@ async fn get_file_hash(out: &Out, file_path: &str) -> Result<Vec<u8>, std::io::E
             .duration_since(std::time::UNIX_EPOCH)
             .expect("Time went backwards")
             .as_secs();
-        let xattr_mtime_ts =
-            if let Some(xattr_mtime_bytes) = xattr_get(file_path, "user.hai.hash_mtime") {
-                if let Ok(xattr_mtime_str) = std::str::from_utf8(&xattr_mtime_bytes) {
-                    xattr_mtime_str.parse::<u64>().ok()
-                } else {
-                    None
-                }
+        let xattr_mtime_ts = if let Some(xattr_mtime_bytes) = xattr_get(file_path, "hash_mtime") {
+            if let Ok(xattr_mtime_str) = std::str::from_utf8(&xattr_mtime_bytes) {
+                xattr_mtime_str.parse::<u64>().ok()
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         if Some(mtime_ts) == xattr_mtime_ts {
-            if let Some(xattr_hash_bytes) = xattr_get(file_path, "user.hai.hash")
+            if let Some(xattr_hash_bytes) = xattr_get(file_path, "hash")
                 && let Ok(xattr_hash_hex_str) = std::str::from_utf8(&xattr_hash_bytes)
             {
                 match hex::decode(xattr_hash_hex_str) {
@@ -851,6 +848,54 @@ fn xattr_set(file_path: &str, key: &str, value: &str) -> Result<(), ()> {
     let new_contents = serde_json::to_string(&json).map_err(|_| ())?;
 
     // Truncate and write the new JSON
+    file.set_len(0).map_err(|_| ())?;
+    file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+    file.write_all(new_contents.as_bytes()).map_err(|_| ())?;
+
+    Ok(())
+}
+
+// --
+
+/// Removes an xattr.
+///
+/// # Returns
+///
+/// Ok if removed successfully or xattr did not exist.
+#[cfg(not(target_os = "windows"))]
+fn xattr_remove(file_path: &str, key: &str) -> Result<(), ()> {
+    let name = format!("user.hai.{}", key);
+    if xattr::get(file_path, &name).ok().flatten().is_none() {
+        return Ok(());
+    }
+    xattr::remove(file_path, &name).map_err(|_| ())
+}
+
+#[cfg(target_os = "windows")]
+fn xattr_remove(file_path: &str, key: &str) -> Result<(), ()> {
+    use serde_json::{Map, Value};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let ads_path = format!("{}:hai", file_path);
+
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&ads_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(()),
+    };
+
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).map_err(|_| ())?;
+    let mut json: Map<String, Value> = serde_json::from_str(&contents).unwrap_or_default();
+    if json.remove(key).is_none() {
+        return Ok(());
+    }
+    let new_contents = serde_json::to_string(&json).map_err(|_| ())?;
+
     file.set_len(0).map_err(|_| ())?;
     file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
     file.write_all(new_contents.as_bytes()).map_err(|_| ())?;
@@ -1020,7 +1065,7 @@ pub async fn sync_down_entries(
                 };
                 match sync_down_policy {
                     LocalAssetFileSyncDownPolicy::Sync
-                    | LocalAssetFileSyncDownPolicy::SyncOnlyXattrs => {
+                    | LocalAssetFileSyncDownPolicy::SyncOnlyXattrs { .. } => {
                         // SyncOnlyXattrs is unexpected for deletion
                         tracing::debug!(
                             %asset_final_path,
@@ -1171,6 +1216,28 @@ pub async fn sync_down_entries(
                 return Ok((source, None, None));
             }
 
+            // Local content already matches the remote revision (i.e. new
+            // revision was a non-content op). Nothing to download, but the
+            // file's xattrs must point at the new revision or later sync-ups
+            // will replace against a stale rev_id.
+            if let LocalAssetFileSyncDownPolicy::SyncOnlyXattrs { decrypted_hash } =
+                &asset_sync_down_policy
+                && let Some(final_path) = final_path.as_deref()
+            {
+                tracing::debug!(
+                    %final_path,
+                    rev_id=%source.asset.rev_id,
+                    "sync: content unchanged, refreshing xattrs");
+                if let Err(e) = asset_file_set_xattrs(final_path, &source) {
+                    errorln!(io, "{}: {}", final_path, e);
+                }
+                if let Err(e) =
+                    asset_data_file_set_xattrs(final_path, &source, decrypted_hash.as_deref())
+                {
+                    errorln!(io, "{}: {}", final_path, e);
+                }
+            }
+
             let data_contents_temp_file =
                 if !matches!(asset_sync_down_policy, LocalAssetFileSyncDownPolicy::Sync) {
                     None
@@ -1310,6 +1377,19 @@ pub async fn sync_down_entries(
                 data_contents_temp_file
             };
 
+            // Metadata: contents unchanged but update xattrs in case revision
+            // changed.
+            if metadata_already_uptodate
+                && let Some(metadata_final_path) = metadata_final_path.as_deref()
+            {
+                if let Err(e) = asset_file_set_xattrs(metadata_final_path, &source) {
+                    errorln!(io, "{}: {}", metadata_final_path, e);
+                }
+                if let Err(e) = asset_metadata_file_set_xattrs(metadata_final_path, &source) {
+                    errorln!(io, "{}: {}", metadata_final_path, e);
+                }
+            }
+
             let metadata_contents_temp_file = if let Some(metadata_final_path) = metadata_final_path
                 && let Some(metadata_contents_temp_file) = metadata_contents_temp_file
             {
@@ -1368,13 +1448,13 @@ pub async fn sync_down_entries(
 /// - user.hai.asset_name
 fn asset_file_set_xattrs(path: &str, source: &AssetSourceMinimal) -> Result<(), String> {
     if let Some((entry_id, seq_id)) = source.iter_info.as_ref() {
-        if xattr_set(&path, "user.hai.entry_id", &entry_id).is_err() {
+        if xattr_set(&path, "entry_id", &entry_id).is_err() {
             return Err("failed to set entry_id xattr".to_string());
         }
-        if xattr_set(&path, "user.hai.seq_id", &seq_id.to_string()).is_err() {
+        if xattr_set(&path, "seq_id", &seq_id.to_string()).is_err() {
             return Err("failed to set seq_id xattr".to_string());
         }
-        if xattr_set(&path, "user.hai.asset_name", &source.asset_name).is_err() {
+        if xattr_set(&path, "asset_name", &source.asset_name).is_err() {
             return Err("failed to set asset_name xattr".to_string());
         }
     }
@@ -1395,7 +1475,7 @@ fn asset_data_file_set_xattrs(
     source: &AssetSourceMinimal,
     decrypted_hash: Option<&[u8]>,
 ) -> Result<(), String> {
-    if xattr_set(&path, "user.hai.rev_id", &source.asset.rev_id).is_err() {
+    if xattr_set(&path, "rev_id", &source.asset.rev_id).is_err() {
         return Err("failed to set rev_id xattr".to_string());
     }
     if let Some(hash) = source.asset.hash.as_ref() {
@@ -1409,20 +1489,24 @@ fn asset_data_file_set_xattrs(
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("Time went backwards")
                 .as_secs();
-            if xattr_set(&path, "user.hai.hash_mtime", &mtime_ts.to_string()).is_err() {
+            if xattr_set(&path, "hash_mtime", &mtime_ts.to_string()).is_err() {
                 return Err("failed to set hash_mtime xattr".to_string());
             }
         }
 
-        if xattr_set(&path, "user.hai.hash", hash).is_err() {
+        if xattr_set(&path, "hash", hash).is_err() {
             return Err("failed to set hash xattr".to_string());
         }
 
         if let Some(decrypted_hash) = decrypted_hash {
             let decrypted_hash_hex = hex::encode(decrypted_hash);
-            if xattr_set(&path, "user.hai.decrypted_hash", &decrypted_hash_hex).is_err() {
+            if xattr_set(&path, "decrypted_hash", &decrypted_hash_hex).is_err() {
                 return Err("failed to set decrypted_hash xattr".to_string());
             }
+        } else if xattr_remove(&path, "decrypted_hash").is_err() {
+            // If the decrypted_hash xattr exists but we no longer have a
+            // decrypted hash, remove it.
+            return Err("failed to remove decrypted_hash xattr".to_string());
         }
     }
     if let Some(AssetMetadataInfo {
@@ -1432,12 +1516,12 @@ fn asset_data_file_set_xattrs(
     }) = source.metadata.as_ref()
     {
         if let Some(_content_encrypted) = content_encrypted {
-            if xattr_set(&path, "user.hai.decrypted", "true").is_err() {
+            if xattr_set(&path, "decrypted", "true").is_err() {
                 return Err("failed to set decrypted xattr".to_string());
             }
         }
         if let Some(content_type) = content_type {
-            if xattr_set(&path, "user.hai.content_type", content_type).is_err() {
+            if xattr_set(&path, "content_type", content_type).is_err() {
                 return Err("failed to set content_type xattr".to_string());
             }
         }
@@ -1459,10 +1543,10 @@ fn asset_metadata_file_set_xattrs(path: &str, source: &AssetSourceMinimal) -> Re
         ..
     }) = source.metadata.as_ref()
     {
-        if xattr_set(&path, "user.hai.is_metadata", "true").is_err() {
+        if xattr_set(&path, "is_metadata", "true").is_err() {
             return Err("failed to set is_metadata xattr".to_string());
         }
-        if xattr_set(&path, "user.hai.rev_id", &rev_id).is_err() {
+        if xattr_set(&path, "rev_id", &rev_id).is_err() {
             return Err("failed to set rev_id xattr".to_string());
         }
         //
@@ -1475,12 +1559,12 @@ fn asset_metadata_file_set_xattrs(path: &str, source: &AssetSourceMinimal) -> Re
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("Time went backwards")
                 .as_secs();
-            if xattr_set(&path, "user.hai.hash_mtime", &mtime_ts.to_string()).is_err() {
+            if xattr_set(&path, "hash_mtime", &mtime_ts.to_string()).is_err() {
                 return Err("failed to set hash_mtime xattr".to_string());
             }
         }
 
-        if xattr_set(&path, "user.hai.hash", &hash).is_err() {
+        if xattr_set(&path, "hash", &hash).is_err() {
             return Err("failed to set hash xattr".to_string());
         }
     }
@@ -1794,8 +1878,8 @@ pub async fn sync_up(
         let sync_new_files = options.sync_new_files;
 
         // Check if the file was previously synced under a different asset name (i.e., moved locally)
-        let previous_asset_name = xattr_get(&file_path, "user.hai.asset_name")
-            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let previous_asset_name =
+            xattr_get(&file_path, "asset_name").and_then(|bytes| String::from_utf8(bytes).ok());
 
         let is_move = match &previous_asset_name {
             Some(old_name) => old_name != &asset_name,
@@ -1907,14 +1991,14 @@ async fn sync_up_data_file(
 ) -> SyncUpResult {
     // Check if this file was originally synced down (has xattrs)
     let existing_rev_id =
-        xattr_get(file_path, "user.hai.rev_id").and_then(|bytes| String::from_utf8(bytes).ok());
+        xattr_get(file_path, "rev_id").and_then(|bytes| String::from_utf8(bytes).ok());
     let existing_entry_id =
-        xattr_get(file_path, "user.hai.entry_id").and_then(|bytes| String::from_utf8(bytes).ok());
+        xattr_get(file_path, "entry_id").and_then(|bytes| String::from_utf8(bytes).ok());
     let existing_hash =
-        xattr_get(file_path, "user.hai.hash").and_then(|bytes| String::from_utf8(bytes).ok());
+        xattr_get(file_path, "hash").and_then(|bytes| String::from_utf8(bytes).ok());
     // Check for decrypted_hash first (indicates file was decrypted during sync-down)
-    let existing_decrypted_hash = xattr_get(file_path, "user.hai.decrypted_hash")
-        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let existing_decrypted_hash =
+        xattr_get(file_path, "decrypted_hash").and_then(|bytes| String::from_utf8(bytes).ok());
 
     let is_previously_synced = existing_rev_id.is_some();
 
@@ -2008,6 +2092,11 @@ async fn sync_up_data_file(
         }
     };
 
+    // Remember the plaintext hash because the server-hash is of the ciphertext
+    // when the asset is encrypted.
+    let is_encrypted = akm_info.is_some();
+    let uploaded_plaintext_hash = hex::encode(Sha256::digest(&file_contents));
+
     // Build asset_entry_ref if we have both entry_id and rev_id (for replace/fork)
     let asset_entry_ref = match (&existing_entry_id, &existing_rev_id) {
         (Some(entry_id), Some(rev_id)) => Some((entry_id.clone(), rev_id.clone())),
@@ -2081,16 +2170,17 @@ async fn sync_up_data_file(
     match reply_rx.await {
         Ok(Ok(asset_entry)) => {
             // Update xattrs with new entry info
-            let _ = xattr_set(file_path, "user.hai.rev_id", &asset_entry.asset.rev_id);
-            let _ = xattr_set(file_path, "user.hai.entry_id", &asset_entry.entry_id);
+            let _ = xattr_set(file_path, "rev_id", &asset_entry.asset.rev_id);
+            let _ = xattr_set(file_path, "entry_id", &asset_entry.entry_id);
             if let Some(hash) = &asset_entry.asset.hash {
                 update_hash_xattrs(file_path, hash);
             }
-            let _ = xattr_set(
-                file_path,
-                "user.hai.seq_id",
-                &asset_entry.seq_id.to_string(),
-            );
+            if is_encrypted {
+                let _ = xattr_set(file_path, "decrypted_hash", &uploaded_plaintext_hash);
+            } else {
+                let _ = xattr_remove(file_path, "decrypted_hash");
+            }
+            let _ = xattr_set(file_path, "seq_id", &asset_entry.seq_id.to_string());
 
             SyncUpResult {
                 file_path: file_path.to_string(),
@@ -2142,13 +2232,13 @@ async fn sync_up_metadata_file(
     debug: bool,
 ) -> SyncUpResult {
     // Check if this metadata file was originally synced down
-    let is_metadata = xattr_get(file_path, "user.hai.is_metadata")
+    let is_metadata = xattr_get(file_path, "is_metadata")
         .map(|bytes| String::from_utf8(bytes).ok())
         .flatten()
         .map(|s| s == "true")
         .unwrap_or(false);
     let existing_hash =
-        xattr_get(file_path, "user.hai.hash").and_then(|bytes| String::from_utf8(bytes).ok());
+        xattr_get(file_path, "hash").and_then(|bytes| String::from_utf8(bytes).ok());
 
     let is_previously_synced = is_metadata && existing_hash.is_some();
 
@@ -2263,12 +2353,12 @@ async fn sync_up_metadata_file(
     {
         Ok(result) => {
             // Update xattrs
-            let _ = xattr_set(file_path, "user.hai.is_metadata", "true");
+            let _ = xattr_set(file_path, "is_metadata", "true");
             if let Some(md) = result.entry.metadata {
                 if let Some(hash) = md.hash {
                     update_hash_xattrs(file_path, &hash);
                 }
-                let _ = xattr_set(file_path, "user.hai.rev_id", &md.rev_id);
+                let _ = xattr_set(file_path, "rev_id", &md.rev_id);
             }
 
             let action = if is_previously_synced {
@@ -2303,7 +2393,7 @@ async fn sync_up_metadata_file(
 
 /// Updates hash-related xattrs after successful upload
 fn update_hash_xattrs(file_path: &str, hash: &str) {
-    let _ = xattr_set(file_path, "user.hai.hash", hash);
+    let _ = xattr_set(file_path, "hash", hash);
 
     // Update mtime
     if let Ok(metadata) = std::fs::metadata(file_path) {
@@ -2312,7 +2402,7 @@ fn update_hash_xattrs(file_path: &str, hash: &str) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("Time went backwards")
                 .as_secs();
-            let _ = xattr_set(file_path, "user.hai.hash_mtime", &mtime_ts.to_string());
+            let _ = xattr_set(file_path, "hash_mtime", &mtime_ts.to_string());
         }
     }
 }
@@ -2364,14 +2454,10 @@ async fn sync_up_move(
     match move_result {
         Ok(result) => {
             // Update xattrs with new move result
-            let _ = xattr_set(file_path, "user.hai.asset_name", new_asset_name);
-            let _ = xattr_set(file_path, "user.hai.rev_id", &result.entry.asset.rev_id);
-            let _ = xattr_set(file_path, "user.hai.entry_id", &result.entry.entry_id);
-            let _ = xattr_set(
-                file_path,
-                "user.hai.seq_id",
-                &result.entry.seq_id.to_string(),
-            );
+            let _ = xattr_set(file_path, "asset_name", new_asset_name);
+            let _ = xattr_set(file_path, "rev_id", &result.entry.asset.rev_id);
+            let _ = xattr_set(file_path, "entry_id", &result.entry.entry_id);
+            let _ = xattr_set(file_path, "seq_id", &result.entry.seq_id.to_string());
             if let Some(hash) = &result.entry.asset.hash {
                 update_hash_xattrs(file_path, hash);
             }
@@ -2386,9 +2472,9 @@ async fn sync_up_move(
             }];
 
             // Now check if the content also changed since last sync
-            let existing_hash = xattr_get(file_path, "user.hai.hash")
-                .and_then(|bytes| String::from_utf8(bytes).ok());
-            let existing_decrypted_hash = xattr_get(file_path, "user.hai.decrypted_hash")
+            let existing_hash =
+                xattr_get(file_path, "hash").and_then(|bytes| String::from_utf8(bytes).ok());
+            let existing_decrypted_hash = xattr_get(file_path, "decrypted_hash")
                 .and_then(|bytes| String::from_utf8(bytes).ok());
             let hash_to_compare = existing_decrypted_hash.as_ref().or(existing_hash.as_ref());
 
