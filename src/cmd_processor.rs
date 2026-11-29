@@ -4602,6 +4602,12 @@ pub async fn process_cmd(
                             matches!(r.action, asset_sync::SyncUpAction::Moved) && r.success
                         })
                         .count();
+                    let forked = sync_results
+                        .iter()
+                        .filter(|r| {
+                            matches!(r.action, asset_sync::SyncUpAction::Forked { .. }) && r.success
+                        })
+                        .count();
                     let skipped = sync_results
                         .iter()
                         .filter(|r| matches!(r.action, asset_sync::SyncUpAction::Skipped))
@@ -4614,10 +4620,11 @@ pub async fn process_cmd(
 
                     outln!(
                         io,
-                        "Sync up complete: {} created, {} updated, {} moved, {} unchanged, {} skipped (new), {} failed",
+                        "Sync up complete: {} created, {} updated, {} moved, {} forked, {} unchanged, {} skipped (new), {} failed",
                         created,
                         updated,
                         moved,
+                        forked,
                         skipped,
                         skipped_new,
                         failed

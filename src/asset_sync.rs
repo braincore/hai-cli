@@ -523,6 +523,9 @@ pub async fn sync_down(
         sync_root=%sync_root.display(),
         "sync: wrote .haisync");
 
+    if failed > 0 {
+        return Err(format!("error: {} entries failed to sync", failed));
+    }
     Ok(())
 }
 
@@ -1624,8 +1627,10 @@ fn asset_metadata_file_set_xattrs(path: &str, source: &AssetSourceMinimal) -> Re
 // Asset Sync Up
 //
 
-use crate::api::types::asset::{AssetMetadataPutArg, PutConflictPolicy};
-use crate::asset_async_writer::{WorkerAssetMsg, WorkerAssetUpdate};
+use crate::api::types::asset::{
+    AssetGetArg, AssetMetadataPutArg, AssetReplaceError, PutConflictPolicy, ReplaceConflictPolicy,
+};
+use crate::asset_async_writer::{AssetSaveError, WorkerAssetMsg, WorkerAssetUpdate};
 
 /// Result of a single file sync-up operation
 pub struct SyncUpResult {
@@ -1645,6 +1650,12 @@ pub enum SyncUpAction {
     Created,
     Updated,
     Moved,
+    /// Remote content changed since last sync:
+    /// 1. Local version written to a forked asset.
+    /// 2. Local file renamed to match forked-asset-name.
+    Forked {
+        original_name: String,
+    },
     Skipped,    // Hash unchanged
     SkippedNew, // New file but sync_new_files=false
 }
@@ -1655,6 +1666,9 @@ impl std::fmt::Display for SyncUpAction {
             SyncUpAction::Created => write!(f, "Created"),
             SyncUpAction::Updated => write!(f, "Updated"),
             SyncUpAction::Moved => write!(f, "Moved"),
+            SyncUpAction::Forked { original_name } => {
+                write!(f, "Forked (conflict with '{}')", original_name)
+            }
             SyncUpAction::Skipped => write!(f, "Skipped (unchanged)"),
             SyncUpAction::SkippedNew => write!(f, "Skipped (new file)"),
         }
@@ -2180,42 +2194,58 @@ async fn sync_up_data_file(
         };
     }
 
-    // Send update through the async writer channel
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    // Use `reject` conflict policy so that stale rev_id can be detected and
+    // handled by our own logic rather than automatically forking.
+    let first_attempt = send_asset_update(
+        &update_asset_tx,
+        api_client,
+        asset_name,
+        asset_entry_ref.clone(),
+        file_contents.clone(),
+        akm_info.clone(),
+        ReplaceConflictPolicy::Reject,
+    )
+    .await;
 
-    let send_result = update_asset_tx
-        .send(WorkerAssetMsg::Update(WorkerAssetUpdate {
-            asset_name: asset_name.to_string(),
-            asset_entry_ref,
-            new_contents: file_contents,
-            is_push: false,
-            put_conflict_policy: None,
-            replace_conflict_policy: None,
-            api_client: api_client.clone(),
-            one_shot: true,
-            akm_info,
-            reply_channel: Some(reply_tx),
-        }))
-        .await;
-
-    if let Err(e) = send_result {
-        return SyncUpResult {
-            file_path: file_path.to_string(),
-            asset_name: asset_name.to_string(),
-            action: if is_update {
-                SyncUpAction::Updated
-            } else {
-                SyncUpAction::Created
+    let write_result: Result<AssetEntry, String> = match first_attempt {
+        Ok(entry) => Ok(entry),
+        Err(SendUpdateError::Other(e)) => Err(e),
+        Err(SendUpdateError::OldRevId) => match asset_entry_ref.clone() {
+            None => Err("rev_id rejected as stale but no entry ref is known".to_string()),
+            Some(stale_ref) => match resolve_stale_rev(
+                &update_asset_tx,
+                api_client,
+                asset_name,
+                stale_ref,
+                existing_hash.as_deref(),
+                file_contents,
+                akm_info,
+            )
+            .await
+            {
+                StaleRevResolution::Written(entry) => Ok(entry),
+                StaleRevResolution::Forked(fork_entry) => {
+                    return finish_fork(
+                        io,
+                        asset_blob_cache,
+                        asset_keyring,
+                        api_client,
+                        username,
+                        file_path,
+                        asset_name,
+                        fork_entry,
+                        is_encrypted,
+                        &uploaded_plaintext_hash,
+                    )
+                    .await;
+                }
+                StaleRevResolution::Failed(e) => Err(e),
             },
-            success: false,
-            error: Some(format!("Failed to send update: {}", e)),
-            dry_run: false,
-        };
-    }
+        },
+    };
 
-    // Wait for reply
-    match reply_rx.await {
-        Ok(Ok(asset_entry)) => {
+    match write_result {
+        Ok(asset_entry) => {
             // Update xattrs with new entry info
             let _ = xattr_set(file_path, "rev_id", &asset_entry.asset.rev_id);
             let _ = xattr_set(file_path, "entry_id", &asset_entry.entry_id);
@@ -2242,18 +2272,6 @@ async fn sync_up_data_file(
                 dry_run: false,
             }
         }
-        Ok(Err(e)) => SyncUpResult {
-            file_path: file_path.to_string(),
-            asset_name: asset_name.to_string(),
-            action: if is_update {
-                SyncUpAction::Updated
-            } else {
-                SyncUpAction::Created
-            },
-            success: false,
-            error: Some(format!("Asset save error: {:?}", e)),
-            dry_run: false,
-        },
         Err(e) => SyncUpResult {
             file_path: file_path.to_string(),
             asset_name: asset_name.to_string(),
@@ -2263,9 +2281,263 @@ async fn sync_up_data_file(
                 SyncUpAction::Created
             },
             success: false,
-            error: Some(format!("Reply channel error: {}", e)),
+            error: Some(e),
             dry_run: false,
         },
+    }
+}
+
+enum SendUpdateError {
+    /// Replace rejected because our rev_id is no longer the latest.
+    OldRevId,
+    Other(String),
+}
+
+/// Sends a write through the async writer and waits for the result.
+async fn send_asset_update(
+    update_asset_tx: &tokio::sync::mpsc::Sender<WorkerAssetMsg>,
+    api_client: &HaiClient,
+    asset_name: &str,
+    asset_entry_ref: Option<(String, String)>,
+    contents: Vec<u8>,
+    akm_info: Option<asset_crypt::AssetKeyMaterial>,
+    replace_conflict_policy: ReplaceConflictPolicy,
+) -> Result<AssetEntry, SendUpdateError> {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    update_asset_tx
+        .send(WorkerAssetMsg::Update(WorkerAssetUpdate {
+            asset_name: asset_name.to_string(),
+            asset_entry_ref,
+            new_contents: contents,
+            is_push: false,
+            put_conflict_policy: None,
+            replace_conflict_policy: Some(replace_conflict_policy),
+            api_client: api_client.clone(),
+            one_shot: true,
+            akm_info,
+            reply_channel: Some(reply_tx),
+        }))
+        .await
+        .map_err(|e| SendUpdateError::Other(format!("Failed to send update: {}", e)))?;
+    match reply_rx.await {
+        Ok(Ok(entry)) => Ok(entry),
+        Ok(Err(AssetSaveError::Replace(api::client::RequestError::Route(
+            AssetReplaceError::OldRevId,
+        )))) => Err(SendUpdateError::OldRevId),
+        Ok(Err(e)) => Err(SendUpdateError::Other(format!("Asset save error: {}", e))),
+        Err(e) => Err(SendUpdateError::Other(format!(
+            "Reply channel error: {}",
+            e
+        ))),
+    }
+}
+
+enum StaleRevResolution {
+    Written(AssetEntry),
+    Forked(AssetEntry),
+    Failed(String),
+}
+
+/// Called when a replace was rejected because the remote has a newer revision
+/// than the one we last synced.
+///
+/// - If the remote content hash still equals the one we last synced, the new
+///   revision(s) were non-content changes (metadata, ACL, ...). Safe to
+///   overwrite: retry against the current rev_id.
+/// - Otherwise it's a real conflict: fork from our stale revision so both
+///   versions survive.
+async fn resolve_stale_rev(
+    update_asset_tx: &tokio::sync::mpsc::Sender<WorkerAssetMsg>,
+    api_client: &HaiClient,
+    asset_name: &str,
+    stale_ref: (String, String),
+    synced_server_hash: Option<&str>,
+    file_contents: Vec<u8>,
+    akm_info: Option<asset_crypt::AssetKeyMaterial>,
+) -> StaleRevResolution {
+    let head = match api_client
+        .asset_get(AssetGetArg::new(asset_name.to_string()))
+        .await
+    {
+        Ok(res) => res.entry,
+        Err(e) => {
+            return StaleRevResolution::Failed(format!(
+                "rev_id is stale and failed to fetch current revision: {}",
+                e
+            ));
+        }
+    };
+
+    let content_unchanged = match (synced_server_hash, head.asset.hash.as_deref()) {
+        (Some(synced), Some(current)) => synced.eq_ignore_ascii_case(current),
+        _ => false,
+    };
+
+    let (entry_ref, policy) = if content_unchanged {
+        tracing::debug!(
+            %asset_name,
+            stale_rev_id=%stale_ref.1,
+            current_rev_id=%head.asset.rev_id,
+            "sync_up: stale rev_id but content unchanged; overwriting");
+        (
+            (head.entry_id.clone(), head.asset.rev_id.clone()),
+            ReplaceConflictPolicy::Reject,
+        )
+    } else {
+        tracing::debug!(
+            %asset_name,
+            stale_rev_id=%stale_ref.1,
+            current_rev_id=%head.asset.rev_id,
+            "sync_up: remote content changed; forking");
+        (stale_ref, ReplaceConflictPolicy::Fork)
+    };
+
+    match send_asset_update(
+        update_asset_tx,
+        api_client,
+        asset_name,
+        Some(entry_ref),
+        file_contents,
+        akm_info,
+        policy,
+    )
+    .await
+    {
+        Ok(entry) if matches!(entry.op, AssetEntryOp::Fork) => StaleRevResolution::Forked(entry),
+        Ok(entry) => StaleRevResolution::Written(entry),
+        Err(SendUpdateError::OldRevId) => StaleRevResolution::Failed(
+            "remote changed again during sync; re-run to retry".to_string(),
+        ),
+        Err(SendUpdateError::Other(e)) => StaleRevResolution::Failed(e),
+    }
+}
+
+/// Splits an asset name into: parent prefix (+ trailing `/`) and basename.
+fn split_asset_name_at_basename(name: &str) -> (&str, &str) {
+    match name.rfind('/') {
+        Some(pos) => (&name[..=pos], &name[pos + 1..]),
+        None => ("", name),
+    }
+}
+
+/// After a sync-up forked an asset:
+/// 1. Rename the local file to the fork's name and point its xattrs at the fork.
+/// 2. Sync down the fork's metadata.
+/// 3. Sync down the current version of the original into its old local path.
+async fn finish_fork(
+    io: &Io,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    asset_keyring: Arc<Mutex<AssetKeyring>>,
+    api_client: &HaiClient,
+    username: &str,
+    file_path: &str,
+    original_name: &str,
+    fork_entry: AssetEntry,
+    is_encrypted: bool,
+    uploaded_plaintext_hash: &str,
+) -> SyncUpResult {
+    let fork_name = fork_entry.name.clone();
+    let action = SyncUpAction::Forked {
+        original_name: original_name.to_string(),
+    };
+    let fail = |msg: String| SyncUpResult {
+        file_path: file_path.to_string(),
+        asset_name: fork_name.clone(),
+        action: action.clone(),
+        success: false,
+        error: Some(msg),
+        dry_run: false,
+    };
+
+    warnln!(
+        io,
+        "Conflict: '{}' changed remotely since last sync. Local version saved as '{}'.",
+        original_name,
+        fork_name
+    );
+
+    let (orig_parent, _) = split_asset_name_at_basename(original_name);
+    let (fork_parent, fork_base) = split_asset_name_at_basename(&fork_name);
+    if orig_parent != fork_parent {
+        return fail(format!(
+            "forked to '{}' outside of '{}'; local file left in place",
+            fork_name, orig_parent
+        ));
+    }
+    let Some(local_dir) = Path::new(file_path).parent() else {
+        return fail("cannot determine local directory".to_string());
+    };
+    let fork_path = local_dir.join(fork_base);
+    let fork_path_str = fork_path.to_string_lossy().to_string();
+    if fork_path.exists() {
+        return fail(format!(
+            "forked to '{}' but '{}' already exists locally; local file left in place",
+            fork_name, fork_path_str
+        ));
+    }
+    if let Err(e) = tokio::fs::rename(file_path, &fork_path).await {
+        return fail(format!(
+            "forked to '{}' but failed to rename local file: {}",
+            fork_name, e
+        ));
+    }
+
+    // Point the renamed file at the fork
+    let _ = xattr_set(&fork_path_str, "asset_name", &fork_name);
+    let _ = xattr_set(&fork_path_str, "entry_id", &fork_entry.entry_id);
+    let _ = xattr_set(&fork_path_str, "rev_id", &fork_entry.asset.rev_id);
+    let _ = xattr_set(&fork_path_str, "seq_id", &fork_entry.seq_id.to_string());
+    if let Some(hash) = &fork_entry.asset.hash {
+        update_hash_xattrs(&fork_path_str, hash);
+    }
+    if is_encrypted {
+        let _ = xattr_set(&fork_path_str, "decrypted_hash", uploaded_plaintext_hash);
+    } else {
+        let _ = xattr_remove(&fork_path_str, "decrypted_hash");
+    }
+
+    // Fetch fresh entries (complete metadata info) for both. The fork's data
+    // resolves to SyncOnlyXattrs so only its metadata is downloaded; the
+    // original is missing locally so it's downloaded in full.
+    let mut entries = vec![];
+    for name in [fork_name.as_str(), original_name] {
+        match api_client
+            .asset_get(AssetGetArg::new(name.to_string()))
+            .await
+        {
+            Ok(res) => entries.push(res.entry),
+            Err(e) => warnln!(io, "failed to fetch '{}' after fork: {}", name, e),
+        }
+    }
+    let local_dir_str = local_dir.to_string_lossy().to_string();
+    let (_, failed) = Box::pin(sync_down_entries_inner(
+        io,
+        asset_blob_cache,
+        asset_keyring,
+        api_client,
+        Some(KeyRecipient::User(username.to_string())),
+        AssetSyncSource::AssetEntry(entries),
+        Some((fork_parent, &local_dir_str)),
+        None,
+        false,
+    ))
+    .await;
+    if failed > 0 {
+        warnln!(
+            io,
+            "failed to sync down '{}' and/or metadata for '{}' after fork; run sync-down to retry",
+            original_name,
+            fork_name
+        );
+    }
+
+    SyncUpResult {
+        file_path: fork_path_str,
+        asset_name: fork_name.clone(),
+        action,
+        success: true,
+        error: None,
+        dry_run: false,
     }
 }
 

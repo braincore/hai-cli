@@ -198,6 +198,8 @@ pub async fn worker_update_asset(
                         .get(&asset_name)
                         .cloned()
                         .or(asset_entry_ref.map(|(id, rev)| (id, rev, vec![])));
+                    let reject_mode =
+                        matches!(replace_conflict_policy, Some(ReplaceConflictPolicy::Reject));
                     let new_entry = if let Some((entry_id, rev_id, ..)) = bottom {
                         match api_client
                             .asset_replace(AssetReplaceArg {
@@ -240,12 +242,23 @@ pub async fn worker_update_asset(
                                 Ok(res.entry)
                             }
                             Err(e) => {
-                                let error_msg = format!("failed to replace asset: {}", e);
-                                errorln!(out, "{}", error_msg);
-                                asset_errors
-                                    .entry(asset_name.clone())
-                                    .or_default()
-                                    .push(error_msg);
+                                let expected_conflict = reject_mode
+                                    && matches!(
+                                        e,
+                                        RequestError::Route(AssetReplaceError::OldRevId)
+                                    );
+                                if expected_conflict {
+                                    tracing::debug!(
+                                        %asset_name,
+                                        "asset-replace: rejected stale rev_id");
+                                } else {
+                                    let error_msg = format!("failed to replace asset: {}", e);
+                                    errorln!(out, "{}", error_msg);
+                                    asset_errors
+                                        .entry(asset_name.clone())
+                                        .or_default()
+                                        .push(error_msg);
+                                }
                                 Err(AssetSaveError::Replace(e))
                             }
                         }
