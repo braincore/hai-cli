@@ -151,6 +151,66 @@ pub fn resolve_haisync(target_dir: &Path) -> Result<Option<HaiSyncResolution>, S
     Ok(None)
 }
 
+/// Returns `s` with a trailing `/` unless it's empty (the root).
+fn with_trailing_slash(s: &str) -> String {
+    if s.is_empty() || s.ends_with('/') {
+        s.to_string()
+    } else {
+        format!("{}/", s)
+    }
+}
+
+/// Rewrites rsync-style sync-down args so the sync root is always the local
+/// directory that mirrors the remote folder. Prefixes are always folders.
+///
+/// - `/a/b/hc`  + `.`   -> (`/a/b/hc/`, `./hc`)
+/// - `/a/b/hc/` + `dst` -> (`/a/b/hc/`, `dst`)
+/// - `` (root)  + `dst` -> (``, `dst`)
+fn normalize_sync_down_args(prefix: &str, target_path: &str) -> (String, std::path::PathBuf) {
+    let target = Path::new(target_path);
+    if prefix.is_empty() || prefix.ends_with('/') {
+        return (prefix.to_string(), target.to_path_buf());
+    }
+    // Non-empty since prefix doesn't end with '/'
+    let last_segment = prefix.rsplit('/').next().unwrap_or_default();
+    (format!("{}/", prefix), target.join(last_segment))
+}
+
+/// Rewrites rsync-style sync-up args so the source always ends with `/` and
+/// the prefix is the remote folder that mirrors it.
+///
+/// - `hc`  + `/a/b`   -> (`hc/`, `/a/b/hc/`)
+/// - `hc/` + `/a/b/hc` -> (`hc/`, `/a/b/hc/`)
+/// - `.`   + `/a/b/`  -> (`./`, `/a/b/`)  (no dir name to append)
+fn normalize_sync_up_args(source_path: &str, prefix: &str) -> (String, String) {
+    let prefix = with_trailing_slash(prefix);
+    if source_path.ends_with('/') {
+        return (source_path.to_string(), prefix);
+    }
+    match Path::new(source_path).file_name() {
+        Some(name) => (
+            format!("{}/", source_path),
+            format!("{}{}/", prefix, name.to_string_lossy()),
+        ),
+        None => (format!("{}/", source_path), prefix),
+    }
+}
+
+/// True if `prefix` is exactly the remote folder that `target_dir` mirrors
+/// under an ancestor `.haisync`. E.g. ancestor `.` holds `/hai/app/hc/`,
+/// target is `./sub`, prefix is `/hai/app/hc/sub/`.
+fn ancestor_covers(res: &HaiSyncResolution, target_dir: &Path, prefix: &str) -> bool {
+    let Ok(target) = target_dir.canonicalize() else {
+        return false;
+    };
+    let Ok(rel) = target.strip_prefix(&res.sync_root) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let expected = format!("{}{}", with_trailing_slash(&res.state.remote_prefix), rel);
+    with_trailing_slash(&expected) == with_trailing_slash(prefix)
+}
+
 pub async fn sync_down(
     io: &Io,
     asset_blob_cache: Arc<AssetBlobCache>,
@@ -165,7 +225,20 @@ pub async fn sync_down(
     //
     // Resolve .haisync state
     //
-    let target_dir = std::path::Path::new(target_path);
+
+    // Normalize before anything else so the nested check, the .haisync lookup
+    // and the .haisync write all use the real sync root.
+    let (normalized_prefix, normalized_target) = match prefix {
+        Some(p) => {
+            let (p, t) = normalize_sync_down_args(p, target_path);
+            (Some(p), t)
+        }
+        None => (None, std::path::PathBuf::from(target_path)),
+    };
+    let prefix = normalized_prefix.as_deref();
+    let target_path_owned = normalized_target.to_string_lossy().to_string();
+    let target_path = target_path_owned.as_str();
+    let target_dir = normalized_target.as_path();
 
     // Check for .haisync in child directories (error if found)
     if target_dir.exists() {
@@ -183,8 +256,10 @@ pub async fn sync_down(
             Ok(Some(resolution)) => {
                 // Validate prefix if one was provided
                 if let Some(prefix) = prefix {
-                    if resolution.state.remote_prefix != prefix {
-                        if resolution.is_ancestor {
+                    if with_trailing_slash(&resolution.state.remote_prefix) != prefix {
+                        if resolution.is_ancestor
+                            && ancestor_covers(&resolution, target_dir, prefix)
+                        {
                             tracing::debug!(
                                 sync_root=%resolution.sync_root.display(),
                                 remote_prefix=%resolution.state.remote_prefix,
@@ -192,8 +267,9 @@ pub async fn sync_down(
                             resolution
                         } else {
                             return Err(format!(
-                                "error: .haisync in '{}' has remote_prefix '{}' but sync was requested with prefix '{}'. \
-                                 Remove the .haisync file to re-initialize.",
+                                "error: '{}' is under sync root '{}' with remote_prefix '{}', \
+                                 which doesn't match requested prefix '{}'.",
+                                target_path,
                                 resolution.sync_root.display(),
                                 resolution.state.remote_prefix,
                                 prefix
@@ -306,8 +382,8 @@ pub async fn sync_down(
         }
     }
 
-    // Determine the folder prefix for saved assets
-    let folder_prefix = get_folder_prefix(&effective_prefix);
+    // Prefixes are always folders
+    let folder_prefix = with_trailing_slash(&effective_prefix);
 
     //
     // Collect all entries — either resume from cursor or start fresh
@@ -342,7 +418,7 @@ pub async fn sync_down(
         // Fresh sync — start from the beginning
         let mut asset_iter_res = match api_client
             .asset_entry_iter(AssetEntryIterArg {
-                prefix: Some(effective_prefix.clone()),
+                prefix: Some(folder_prefix.clone()),
                 limit: 200,
                 include_attachments: false,
             })
@@ -1498,6 +1574,15 @@ pub async fn sync_up(
     target_prefix: Option<&str>,
     options: SyncUpOptions,
 ) -> Result<Vec<SyncUpResult>, String> {
+    let (normalized_source, normalized_prefix) = match target_prefix {
+        Some(p) => {
+            let (s, p) = normalize_sync_up_args(source_path, p);
+            (s, Some(p))
+        }
+        None => (source_path.to_string(), None),
+    };
+    let source_path = normalized_source.as_str();
+    let target_prefix = normalized_prefix.as_deref();
     let source_dir = Path::new(source_path);
 
     if !source_dir.exists() {
@@ -1531,9 +1616,10 @@ pub async fn sync_up(
     let (effective_source, effective_prefix) = match resolve_haisync(source_dir) {
         Ok(Some(resolution)) => {
             let (effective_source, effective_prefix) = if let Some(prefix) = target_prefix {
-                if resolution.state.remote_prefix != prefix {
-                    if resolution.is_ancestor {
-                        // Ancestor has a different prefix — use the ancestor's sync root
+                if with_trailing_slash(&resolution.state.remote_prefix) != prefix {
+                    if resolution.is_ancestor && ancestor_covers(&resolution, source_dir, prefix) {
+                        // Source is a subfolder of an ancestor sync root that
+                        // mirrors this prefix —> use the ancestor's sync root
                         if options.debug {
                             tracing::debug!(
                                 sync_root=%resolution.sync_root.display(),
