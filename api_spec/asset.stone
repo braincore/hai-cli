@@ -238,6 +238,8 @@ route remove(AssetRemoveArg, AssetRemoveResult, AssetRemoveError)
 
 struct AssetRemoveArg 
     name String(min_length=1)
+    rev_id String(min_length=1)?
+        "If set, revision ID must be the most recent for the asset."
 
 struct AssetRemoveResult
     entry AssetEntry
@@ -245,6 +247,9 @@ struct AssetRemoveResult
 union AssetRemoveError
     bad_name
     no_permission
+    bad_rev_id
+    old_rev_id
+        "Revision ID is no longer the most recent for the asset."
     contention
         "Blocked by concurrent writes to the asset or one of its parent
         folders. Retry after a short delay with backoff."

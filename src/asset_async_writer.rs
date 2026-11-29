@@ -242,10 +242,16 @@ pub async fn worker_update_asset(
                                 Ok(res.entry)
                             }
                             Err(e) => {
+                                // OldRevId: chain moved on. BadEntryId: chain
+                                // ends in a delete. Both are resolved by the
+                                // caller in Reject mode.
                                 let expected_conflict = reject_mode
                                     && matches!(
                                         e,
-                                        RequestError::Route(AssetReplaceError::OldRevId)
+                                        RequestError::Route(
+                                            AssetReplaceError::OldRevId
+                                                | AssetReplaceError::BadEntryId
+                                        )
                                     );
                                 if expected_conflict {
                                     tracing::debug!(

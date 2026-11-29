@@ -7012,15 +7012,22 @@ impl ::serde::ser::Serialize for AssetRedactions {
 #[non_exhaustive] // structs may have more fields added in the future.
 pub struct AssetRemoveArg {
     pub name: String,
+    /// If set, revision ID must be the most recent for the asset.
+    pub rev_id: Option<String>,
 }
 
 impl AssetRemoveArg {
     pub fn new(name: String) -> Self {
-        AssetRemoveArg { name }
+        AssetRemoveArg { name, rev_id: None }
+    }
+
+    pub fn with_rev_id(mut self, value: String) -> Self {
+        self.rev_id = Some(value);
+        self
     }
 }
 
-const ASSET_REMOVE_ARG_FIELDS: &[&str] = &["name"];
+const ASSET_REMOVE_ARG_FIELDS: &[&str] = &["name", "rev_id"];
 impl AssetRemoveArg {
     pub(crate) fn internal_deserialize<'de, V: ::serde::de::MapAccess<'de>>(
         map: V,
@@ -7033,6 +7040,7 @@ impl AssetRemoveArg {
         optional: bool,
     ) -> Result<Option<AssetRemoveArg>, V::Error> {
         let mut field_name = None;
+        let mut field_rev_id = None;
         let mut nothing = true;
         while let Some(key) = map.next_key::<&str>()? {
             nothing = false;
@@ -7042,6 +7050,12 @@ impl AssetRemoveArg {
                         return Err(::serde::de::Error::duplicate_field("name"));
                     }
                     field_name = Some(map.next_value()?);
+                }
+                "rev_id" => {
+                    if field_rev_id.is_some() {
+                        return Err(::serde::de::Error::duplicate_field("rev_id"));
+                    }
+                    field_rev_id = Some(map.next_value()?);
                 }
                 _ => {
                     // unknown field allowed and ignored
@@ -7054,6 +7068,7 @@ impl AssetRemoveArg {
         }
         let result = AssetRemoveArg {
             name: field_name.ok_or_else(|| ::serde::de::Error::missing_field("name"))?,
+            rev_id: field_rev_id.and_then(Option::flatten),
         };
         Ok(Some(result))
     }
@@ -7064,6 +7079,9 @@ impl AssetRemoveArg {
     ) -> Result<(), S::Error> {
         use serde::ser::SerializeStruct;
         s.serialize_field("name", &self.name)?;
+        if let Some(val) = &self.rev_id {
+            s.serialize_field("rev_id", val)?;
+        }
         Ok(())
     }
 }
@@ -7090,7 +7108,7 @@ impl ::serde::ser::Serialize for AssetRemoveArg {
     fn serialize<S: ::serde::ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // struct serializer
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("AssetRemoveArg", 1)?;
+        let mut s = serializer.serialize_struct("AssetRemoveArg", 2)?;
         self.internal_serialize::<S>(&mut s)?;
         s.end()
     }
@@ -7101,6 +7119,9 @@ impl ::serde::ser::Serialize for AssetRemoveArg {
 pub enum AssetRemoveError {
     BadName,
     NoPermission,
+    BadRevId,
+    /// Revision ID is no longer the most recent for the asset.
+    OldRevId,
     /// Blocked by concurrent writes to the asset or one of its parent folders. Retry after a short
     /// delay with backoff.
     Contention,
@@ -7127,6 +7148,8 @@ impl<'de> ::serde::de::Deserialize<'de> for AssetRemoveError {
                 let value = match tag {
                     "bad_name" => AssetRemoveError::BadName,
                     "no_permission" => AssetRemoveError::NoPermission,
+                    "bad_rev_id" => AssetRemoveError::BadRevId,
+                    "old_rev_id" => AssetRemoveError::OldRevId,
                     "contention" => AssetRemoveError::Contention,
                     _ => AssetRemoveError::Other,
                 };
@@ -7134,7 +7157,14 @@ impl<'de> ::serde::de::Deserialize<'de> for AssetRemoveError {
                 Ok(value)
             }
         }
-        const VARIANTS: &[&str] = &["bad_name", "no_permission", "contention", "other"];
+        const VARIANTS: &[&str] = &[
+            "bad_name",
+            "no_permission",
+            "bad_rev_id",
+            "old_rev_id",
+            "contention",
+            "other",
+        ];
         deserializer.deserialize_struct("AssetRemoveError", VARIANTS, EnumVisitor)
     }
 }
@@ -7156,6 +7186,18 @@ impl ::serde::ser::Serialize for AssetRemoveError {
                 s.serialize_field(".tag", "no_permission")?;
                 s.end()
             }
+            AssetRemoveError::BadRevId => {
+                // unit
+                let mut s = serializer.serialize_struct("AssetRemoveError", 1)?;
+                s.serialize_field(".tag", "bad_rev_id")?;
+                s.end()
+            }
+            AssetRemoveError::OldRevId => {
+                // unit
+                let mut s = serializer.serialize_struct("AssetRemoveError", 1)?;
+                s.serialize_field(".tag", "old_rev_id")?;
+                s.end()
+            }
             AssetRemoveError::Contention => {
                 // unit
                 let mut s = serializer.serialize_struct("AssetRemoveError", 1)?;
@@ -7174,6 +7216,7 @@ impl ::std::error::Error for AssetRemoveError {}
 impl ::std::fmt::Display for AssetRemoveError {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match self {
+            AssetRemoveError::OldRevId => f.write_str("Revision ID is no longer the most recent for the asset."),
             AssetRemoveError::Contention => f.write_str("Blocked by concurrent writes to the asset or one of its parent folders. Retry after a short delay with backoff."),
             _ => write!(f, "{:?}", *self),
         }

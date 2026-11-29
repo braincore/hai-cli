@@ -3997,6 +3997,7 @@ pub async fn process_cmd(
                 match api_client
                     .asset_remove(AssetRemoveArg {
                         name: asset_entry.name.clone(),
+                        rev_id: None,
                     })
                     .await
                 {
@@ -4033,6 +4034,7 @@ pub async fn process_cmd(
                     match api_client
                         .asset_remove(AssetRemoveArg {
                             name: asset_entry.name.clone(),
+                            rev_id: None,
                         })
                         .await
                     {
@@ -4511,6 +4513,9 @@ pub async fn process_cmd(
             source_path,
             target_prefix,
             sync_new_files,
+            sync_deletes,
+            init_haisync,
+            force,
             dry_run,
         }) => {
             let username = if let Some(account) = session.account.as_ref() {
@@ -4557,6 +4562,9 @@ pub async fn process_cmd(
                 target_prefix.as_deref(),
                 asset_sync::SyncUpOptions {
                     sync_new_files,
+                    sync_deletes,
+                    init_haisync,
+                    force_deletes: force,
                     max_concurrent_uploads: 10,
                     debug,
                     dry_run,
@@ -4616,15 +4624,22 @@ pub async fn process_cmd(
                         .iter()
                         .filter(|r| matches!(r.action, asset_sync::SyncUpAction::SkippedNew))
                         .count();
+                    let deleted = sync_results
+                        .iter()
+                        .filter(|r| {
+                            matches!(r.action, asset_sync::SyncUpAction::Deleted) && r.success
+                        })
+                        .count();
                     let failed = sync_results.iter().filter(|r| !r.success).count();
 
                     outln!(
                         io,
-                        "Sync up complete: {} created, {} updated, {} moved, {} forked, {} unchanged, {} skipped (new), {} failed",
+                        "Sync up complete: {} created, {} updated, {} moved, {} forked, {} deleted, {} unchanged, {} skipped (new), {} failed",
                         created,
                         updated,
                         moved,
                         forked,
+                        deleted,
                         skipped,
                         skipped_new,
                         failed
@@ -4665,6 +4680,9 @@ pub async fn process_cmd(
                 None,
                 asset_sync::SyncUpOptions {
                     sync_new_files: true,
+                    sync_deletes: true,
+                    init_haisync: false,
+                    force_deletes: false,
                     max_concurrent_uploads: 1,
                     debug,
                     dry_run: true,

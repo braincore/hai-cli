@@ -784,6 +784,12 @@ pub struct AssetSyncUpCmd {
     pub target_prefix: String,
     /// Whether to sync new files
     pub sync_new_files: bool,
+    /// Whether to delete remote assets whose local files were deleted
+    pub sync_deletes: bool,
+    /// Whether to create a .haisync (if missing) for two-way sync
+    pub init_haisync: bool,
+    /// Whether to bypass the mass-delete guard
+    pub force: bool,
     /// Whether to do a dry run
     pub dry_run: bool,
 }
@@ -1731,6 +1737,9 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
         }),
         "asset-sync-up" => Cmd::AssetSyncUp(AssetSyncUpCmd {
             sync_new_files: r.opts.bool("new"),
+            sync_deletes: r.opts.bool("deletes"),
+            init_haisync: r.opts.bool("init"),
+            force: r.opts.bool("force"),
             dry_run: r.opts.bool("dry"),
             source_path: r.take(0),
             target_prefix: r.take(1),

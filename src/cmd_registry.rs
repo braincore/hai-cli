@@ -1793,6 +1793,15 @@ add it to the toolbox.
         )
         .with_opts(&[
             flag("new", "Whether to sync up new files (default: false)"),
+            flag(
+                "deletes",
+                "Whether to delete remote assets whose local files were deleted; requires .haisync (default: false)",
+            ),
+            flag(
+                "init",
+                "Create a .haisync if none exists so the folder can be synced in both directions",
+            ),
+            flag("force", "Allow deleting more than half of the synced files at once"),
             flag("dry", "Whether to perform a dry run with no changes made"),
         ])
         .with_traits(Traits::NONE.assets().fs()),

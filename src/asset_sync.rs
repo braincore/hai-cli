@@ -2,6 +2,7 @@ use futures::future::join_all;
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::fs::create_dir_all;
@@ -41,6 +42,27 @@ pub struct HaiSyncState {
     /// provided by the API after listing entries.
     /// `None` means no sync has been performed yet (fresh state).
     pub cursor: Option<String>,
+    /// Map from local file path to the last-synced asset revision
+    /// (`<entry_id>@<rev_id>`).
+    ///
+    /// File path is relative to sync root (asset name minus`remote_prefix`).
+    /// Purpose: 1. Detect local deletions; 2. Fallback if file xattrs missing
+    /// NOTE: `.metadata` files are not tracked.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+}
+
+/// Parses a `files` value: `<entry_id>@<rev_id>` -> (entry_id, rev_id).
+fn parse_file_ref(value: &str) -> Option<(String, String)> {
+    let (entry_id, rev_id) = value.split_once('@')?;
+    if entry_id.is_empty() || rev_id.is_empty() {
+        return None;
+    }
+    Some((entry_id.to_string(), rev_id.to_string()))
+}
+
+fn format_file_ref(entry_id: &str, rev_id: &str) -> String {
+    format!("{}@{}", entry_id, rev_id)
 }
 
 impl HaiSyncState {
@@ -54,12 +76,61 @@ impl HaiSyncState {
     }
 
     /// Write this state to a `.haisync` file in the given directory.
+    ///
+    /// Written atomically (temp file + rename) so a crash can't leave a
+    /// truncated file behind.
     pub fn write_to_dir(&self, dir: &Path) -> Result<(), String> {
         let path = dir.join(HAISYNC_FILENAME);
+        let tmp_path = dir.join(format!("{}.tmp", HAISYNC_FILENAME));
         let contents = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize haisync state: {}", e))?;
-        std::fs::write(&path, contents)
+        std::fs::write(&tmp_path, contents)
+            .map_err(|e| format!("Failed to write {}: {}", tmp_path.display(), e))?;
+        std::fs::rename(&tmp_path, &path)
             .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+    }
+
+    /// Key in `files` for `asset_name`, or `None` if it's outside the prefix.
+    fn file_key<'a>(&self, asset_name: &'a str) -> Option<&'a str> {
+        let prefix = with_trailing_slash(&self.remote_prefix);
+        asset_name
+            .strip_prefix(prefix.as_str())
+            .filter(|k| !k.is_empty())
+    }
+
+    fn asset_name_for_key(&self, key: &str) -> String {
+        format!("{}{}", with_trailing_slash(&self.remote_prefix), key)
+    }
+
+    /// Synced (entry_id, rev_id) recorded for `asset_name`, if any.
+    fn file_ref(&self, asset_name: &str) -> Option<(String, String)> {
+        self.files
+            .get(self.file_key(asset_name)?)
+            .and_then(|v| parse_file_ref(v))
+    }
+
+    /// Updates the `files` record for `asset_name` from what's on disk:
+    /// - local file exists with xattrs for this asset -> record entry_id@rev_id
+    /// - local file is gone -> drop the record
+    /// - local file exists without matching xattrs -> leave as-is
+    fn reconcile_file(&mut self, sync_root: &Path, asset_name: &str) {
+        let Some(key) = self.file_key(asset_name) else {
+            return;
+        };
+        let key = key.to_string();
+        let path = sync_root.join(&key);
+        if !path.exists() {
+            self.files.remove(&key);
+            return;
+        }
+        let path_str = path.to_string_lossy();
+        let get = |k: &str| xattr_get(&path_str, k).and_then(|b| String::from_utf8(b).ok());
+        if get("asset_name").as_deref() == Some(asset_name)
+            && let Some(entry_id) = get("entry_id")
+            && let Some(rev_id) = get("rev_id")
+        {
+            self.files.insert(key, format_file_ref(&entry_id, &rev_id));
+        }
     }
 }
 
@@ -299,6 +370,7 @@ pub async fn sync_down(
                     let state = HaiSyncState {
                         remote_prefix: prefix.to_string(),
                         cursor: None,
+                        files: Default::default(),
                     };
                     HaiSyncResolution {
                         sync_root: target_dir.to_path_buf(),
@@ -323,6 +395,7 @@ pub async fn sync_down(
             let state = HaiSyncState {
                 remote_prefix: prefix.to_string(),
                 cursor: None,
+                files: Default::default(),
             };
             HaiSyncResolution {
                 sync_root: target_dir.to_path_buf(),
@@ -431,6 +504,7 @@ pub async fn sync_down(
                 let fresh_state = HaiSyncState {
                     remote_prefix: effective_prefix.clone(),
                     cursor: None,
+                    files: Default::default(),
                 };
                 if let Err(write_err) = fresh_state.write_to_dir(&sync_root) {
                     warnln!(io, "failed to write .haisync: {}", write_err);
@@ -501,18 +575,30 @@ pub async fn sync_down(
     )
     .await;
 
-    // Write updated .haisync after sync. Only advance the cursor if every
-    // entry succeeded so failed entries can be retried later.
+    // Record what's now on disk for each entry (used to detect local
+    // deletes). Failed entries are reconciled too, reflecting whatever state
+    // they were left in.
+    for entry in fast_forward_entries(entries) {
+        if matches!(entry.op, AssetEntryOp::Delete) {
+            // Deleted remotely. If the local copy was kept due to local
+            // changes, it's no longer a synced file.
+            if let Some(key) = haisync_state.file_key(&entry.name) {
+                let key = key.to_string();
+                haisync_state.files.remove(&key);
+            }
+        } else {
+            haisync_state.reconcile_file(&sync_root, &entry.name);
+        }
+    }
+
+    // Only advance the cursor if every entry succeeded so failed entries are
+    // retried next time.
     if failed > 0 {
         warnln!(
             io,
             "{} entries failed to sync. Not advancing sync cursor; re-run to retry.",
             failed
         );
-        if haisync_state.cursor.is_some() {
-            // Skip writing sync state since cursor isn't changing.
-            return Err(format!("error: {} entries failed to sync", failed));
-        }
     } else if let Some(cursor) = latest_cursor {
         haisync_state.cursor = Some(cursor);
     }
@@ -1656,6 +1742,8 @@ pub enum SyncUpAction {
     Forked {
         original_name: String,
     },
+    /// Local file was deleted, so the remote asset was removed.
+    Deleted,
     Skipped,    // Hash unchanged
     SkippedNew, // New file but sync_new_files=false
 }
@@ -1666,6 +1754,7 @@ impl std::fmt::Display for SyncUpAction {
             SyncUpAction::Created => write!(f, "Created"),
             SyncUpAction::Updated => write!(f, "Updated"),
             SyncUpAction::Moved => write!(f, "Moved"),
+            SyncUpAction::Deleted => write!(f, "Deleted"),
             SyncUpAction::Forked { original_name } => {
                 write!(f, "Forked (conflict with '{}')", original_name)
             }
@@ -1678,15 +1767,30 @@ impl std::fmt::Display for SyncUpAction {
 /// Options for sync-up operation
 pub struct SyncUpOptions {
     pub sync_new_files: bool,
+    /// Delete remote assets whose local files were deleted since last sync.
+    /// Requires a `.haisync`.
+    pub sync_deletes: bool,
+    /// If no `.haisync` exists, create one so the folder can be synced in
+    /// both directions.
+    pub init_haisync: bool,
+    /// Bypass the mass-delete guard.
+    pub force_deletes: bool,
     pub max_concurrent_uploads: usize,
     pub debug: bool,
     pub dry_run: bool,
 }
 
+/// Deleting at least this many files, when that's more than half of all
+/// synced files, requires `force_deletes`.
+const MASS_DELETE_MIN: usize = 10;
+
 impl Default for SyncUpOptions {
     fn default() -> Self {
         Self {
             sync_new_files: false,
+            sync_deletes: false,
+            init_haisync: false,
+            force_deletes: false,
             max_concurrent_uploads: 10,
             debug: false,
             dry_run: false,
@@ -1758,8 +1862,15 @@ pub async fn sync_up(
     //
     // Resolve .haisync from source or ancestors
     //
+    // (sync_root, state, is_new). Set when there's a .haisync to maintain.
+    let mut haisync: Option<(std::path::PathBuf, HaiSyncState, bool)> = None;
     let (effective_source, effective_prefix) = match resolve_haisync(source_dir) {
         Ok(Some(resolution)) => {
+            haisync = Some((
+                resolution.sync_root.clone(),
+                resolution.state.clone(),
+                false,
+            ));
             let (effective_source, effective_prefix) = if let Some(prefix) = target_prefix {
                 if with_trailing_slash(&resolution.state.remote_prefix) != prefix {
                     if resolution.is_ancestor && ancestor_covers(&resolution, source_dir, prefix) {
@@ -1831,6 +1942,20 @@ pub async fn sync_up(
         Ok(None) => {
             // No .haisync found
             if let Some(prefix) = target_prefix {
+                if options.init_haisync {
+                    let sync_root = source_dir.canonicalize().map_err(|e| {
+                        format!("Failed to canonicalize '{}': {}", source_dir.display(), e)
+                    })?;
+                    haisync = Some((
+                        sync_root,
+                        HaiSyncState {
+                            remote_prefix: prefix.to_string(),
+                            cursor: None,
+                            files: Default::default(),
+                        },
+                        true,
+                    ));
+                }
                 (source_path.to_string(), prefix.to_string())
             } else {
                 return Err(format!(
@@ -1844,6 +1969,14 @@ pub async fn sync_up(
             return Err(format!("Failed to resolve .haisync: {}", e));
         }
     };
+
+    if options.sync_deletes && haisync.is_none() {
+        return Err(
+            "Syncing deletes requires a .haisync to know which files were synced. \
+             Sync down first, or use init to create one."
+                .to_string(),
+        );
+    }
 
     let has_trailing_slash = effective_source.ends_with('/');
     let source_path = Path::new(&effective_source);
@@ -1923,6 +2056,60 @@ pub async fn sync_up(
 
     let dry_run = options.dry_run;
 
+    // Asset names that local files were moved away from. Used to keep moves
+    // from being mistaken for deletes, and to update .haisync afterwards.
+    let moved_from: HashSet<String> = if haisync.is_some() {
+        file_pairs
+            .iter()
+            .filter(|(_, _, is_metadata)| !is_metadata)
+            .filter_map(|(file_path, asset_name, _)| {
+                xattr_get(file_path, "asset_name")
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .filter(|old| old != asset_name)
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    //
+    // Find local deletes: check existence of each file recorded in .haisync
+    // (that weren't moved).
+    //
+    let mut delete_candidates: Vec<(String, String, String, String)> = vec![]; // (key, asset_name, entry_id, synced_rev_id)
+    if options.sync_deletes
+        && let Some((sync_root, state, _)) = haisync.as_ref()
+    {
+        for (key, value) in &state.files {
+            let asset_name = state.asset_name_for_key(key);
+            if sync_root.join(key).exists() || moved_from.contains(&asset_name) {
+                continue;
+            }
+            let Some((entry_id, rev_id)) = parse_file_ref(value) else {
+                warnln!(
+                    io,
+                    "Ignoring malformed .haisync entry for '{}': '{}'",
+                    key,
+                    value
+                );
+                continue;
+            };
+            delete_candidates.push((key.clone(), asset_name, entry_id, rev_id));
+        }
+        if !dry_run
+            && !options.force_deletes
+            && delete_candidates.len() >= MASS_DELETE_MIN
+            && delete_candidates.len() * 2 > state.files.len()
+        {
+            return Err(format!(
+                "Refusing to delete {} of {} synced files. Review with a dry run, \
+                 then re-run with force to proceed.",
+                delete_candidates.len(),
+                state.files.len()
+            ));
+        }
+    }
+
     // Process files with concurrency control
     let semaphore = Arc::new(Semaphore::new(options.max_concurrent_uploads));
     let mut handles = Vec::new();
@@ -1937,6 +2124,11 @@ pub async fn sync_up(
         let sem_clone = Arc::clone(&semaphore);
         let debug = options.debug;
         let sync_new_files = options.sync_new_files;
+        // Fallback for files whose xattrs were lost (e.g. editor save-and-swap
+        // without xattrs).
+        let haisync_ref = haisync
+            .as_ref()
+            .and_then(|(_, state, _)| state.file_ref(&asset_name));
 
         // Check if the file was previously synced under a different asset name (i.e., moved locally)
         let previous_asset_name =
@@ -2006,6 +2198,7 @@ pub async fn sync_up(
                         update_asset_tx_clone,
                         &file_path,
                         &asset_name,
+                        haisync_ref,
                         sync_new_files,
                         dry_run,
                         debug,
@@ -2019,7 +2212,7 @@ pub async fn sync_up(
     }
 
     // Collect results
-    let mut results = Vec::new();
+    let mut results: Vec<SyncUpResult> = Vec::new();
     for handle in join_all(handles).await {
         match handle {
             Ok(result) => results.extend(result),
@@ -2029,7 +2222,155 @@ pub async fn sync_up(
         }
     }
 
+    //
+    // Deletes (after uploads; candidates already exclude moves)
+    //
+    if !delete_candidates.is_empty()
+        && let Some((sync_root, ..)) = haisync.as_ref()
+    {
+        let sync_root = sync_root.clone();
+        for (key, asset_name, entry_id, synced_rev_id) in delete_candidates {
+            let res = sync_up_delete(
+                api_client,
+                &sync_root,
+                &key,
+                &asset_name,
+                &entry_id,
+                &synced_rev_id,
+                dry_run,
+            )
+            .await;
+            if res.success
+                && !res.dry_run
+                && let Some((_, state, _)) = haisync.as_mut()
+            {
+                state.files.remove(&key);
+            }
+            results.push(res);
+        }
+    }
+
+    //
+    // Update .haisync's files from what's now on disk. The cursor is left
+    // alone: sync-down will see our own writes and only refresh xattrs.
+    //
+    if !dry_run && let Some((sync_root, mut state, is_new)) = haisync {
+        for res in results.iter().filter(|r| r.success) {
+            match &res.action {
+                SyncUpAction::Deleted | SyncUpAction::SkippedNew => {}
+                SyncUpAction::Forked { original_name } => {
+                    state.reconcile_file(&sync_root, &res.asset_name);
+                    state.reconcile_file(&sync_root, original_name);
+                }
+                _ => state.reconcile_file(&sync_root, &res.asset_name),
+            }
+        }
+        for old_name in &moved_from {
+            state.reconcile_file(&sync_root, old_name);
+        }
+        match state.write_to_dir(&sync_root) {
+            Ok(()) if is_new => outln!(
+                io,
+                "Created .haisync in '{}' for two-way sync with '{}'",
+                sync_root.display(),
+                state.remote_prefix
+            ),
+            Ok(()) => {}
+            Err(e) => warnln!(io, "failed to write .haisync: {}", e),
+        }
+    }
+
     Ok(results)
+}
+
+/// Deletes a remote asset whose local file was deleted since last sync.
+///
+/// Remove is conditional on the last-synced revision. If the remote has had
+/// updates, delete is rejected to avoid losing changes.
+async fn sync_up_delete(
+    api_client: &HaiClient,
+    sync_root: &Path,
+    key: &str,
+    asset_name: &str,
+    entry_id: &str,
+    synced_rev_id: &str,
+    dry_run: bool,
+) -> SyncUpResult {
+    use crate::api::types::asset::{AssetRemoveArg, AssetRemoveError, AssetRevisionGetError};
+
+    let local_path = sync_root.join(key);
+    let result = |success: bool, error: Option<String>| SyncUpResult {
+        file_path: local_path.to_string_lossy().to_string(),
+        asset_name: asset_name.to_string(),
+        action: SyncUpAction::Deleted,
+        success,
+        error,
+        dry_run,
+    };
+
+    if dry_run {
+        return result(true, None);
+    }
+
+    tracing::debug!(%asset_name, %synced_rev_id, "sync_up_delete: removing");
+    match api_client
+        .asset_remove(AssetRemoveArg {
+            name: asset_name.to_string(),
+            // Set `rev_id` to avoid deleting if remote has changed.
+            rev_id: Some(synced_rev_id.to_string()),
+        })
+        .await
+    {
+        Ok(_) => {
+            // The local .metadata is a read-only companion; remove it too.
+            let metadata_path = format!("{}{}", local_path.to_string_lossy(), METADATA_EXTENSION);
+            let _ = tokio::fs::remove_file(&metadata_path).await;
+            result(true, None)
+        }
+        Err(api::client::RequestError::Route(AssetRemoveError::BadName)) => {
+            tracing::debug!(%asset_name, "sync_up_delete: already gone remotely");
+            result(true, None)
+        }
+        Err(api::client::RequestError::Route(AssetRemoveError::OldRevId)) => {
+            // Query latest revision to understand why removal was rejected:
+            // was remote edited, moved, or deleted? or, does the name belong
+            // to a different asset chain now?
+            match latest_revision(api_client, entry_id).await {
+                Ok(rev) if matches!(rev.op, AssetEntryOp::Delete) => {
+                    tracing::debug!(%asset_name, "sync_up_delete: already deleted remotely");
+                    result(true, None)
+                }
+                Err(api::client::RequestError::Route(AssetRevisionGetError::BadEntryRef)) => {
+                    tracing::debug!(%asset_name, %entry_id, "sync_up_delete: entry gone remotely");
+                    result(true, None)
+                }
+                Ok(rev) if matches!(rev.op, AssetEntryOp::Move) => result(
+                    false,
+                    Some(
+                        "moved remotely since last sync; not deleting. \
+                         Sync down to get it at its new location."
+                            .to_string(),
+                    ),
+                ),
+                Ok(_) => result(
+                    false,
+                    Some(
+                        "changed remotely since last sync; not deleting. \
+                         Sync down to restore it."
+                            .to_string(),
+                    ),
+                ),
+                Err(e) => result(
+                    false,
+                    Some(format!(
+                        "changed remotely since last sync and failed to check how: {}; not deleting",
+                        e
+                    )),
+                ),
+            }
+        }
+        Err(e) => result(false, Some(format!("Failed to delete: {}", e))),
+    }
 }
 
 /// Syncs a single data file up to the remote server.
@@ -2046,15 +2387,31 @@ async fn sync_up_data_file(
     update_asset_tx: tokio::sync::mpsc::Sender<WorkerAssetMsg>,
     file_path: &str,
     asset_name: &str,
+    // (entry_id, rev_id) from .haisync, used if the file's xattrs are missing
+    haisync_ref: Option<(String, String)>,
     sync_new_files: bool,
     dry_run: bool,
     #[allow(unused_variables)] debug: bool,
 ) -> SyncUpResult {
     // Check if this file was originally synced down (has xattrs)
-    let existing_rev_id =
+    let mut existing_rev_id =
         xattr_get(file_path, "rev_id").and_then(|bytes| String::from_utf8(bytes).ok());
-    let existing_entry_id =
+    let mut existing_entry_id =
         xattr_get(file_path, "entry_id").and_then(|bytes| String::from_utf8(bytes).ok());
+    if (existing_rev_id.is_none() || existing_entry_id.is_none())
+        && let Some((entry_id, rev_id)) = haisync_ref
+    {
+        // xattrs are missing (possibly an editor save-and-swap w/o xattrs).
+        // But, .haisync has revision record for it so a conditional replace
+        // can still be used.
+        tracing::debug!(
+            %file_path,
+            %entry_id,
+            %rev_id,
+            "sync_up: xattrs missing; using .haisync ref");
+        existing_entry_id = Some(entry_id);
+        existing_rev_id = Some(rev_id);
+    }
     let existing_hash =
         xattr_get(file_path, "hash").and_then(|bytes| String::from_utf8(bytes).ok());
     // Check for decrypted_hash first (indicates file was decrypted during sync-down)
@@ -2210,6 +2567,34 @@ async fn sync_up_data_file(
     let write_result: Result<AssetEntry, String> = match first_attempt {
         Ok(entry) => Ok(entry),
         Err(SendUpdateError::Other(e)) => Err(e),
+        Err(SendUpdateError::EntryDeleted) => {
+            // A replace was attempted, so the entry ref exists
+            let entry_id = asset_entry_ref
+                .as_ref()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+            match recreate_deleted_asset(
+                &update_asset_tx,
+                api_client,
+                asset_name,
+                &entry_id,
+                file_contents,
+                akm_info,
+            )
+            .await
+            {
+                StaleRevResolution::Recreated(entry) => {
+                    warnln!(
+                        io,
+                        "'{}' was deleted remotely but has local changes; recreated it.",
+                        asset_name
+                    );
+                    Ok(entry)
+                }
+                StaleRevResolution::Failed(e) => Err(e),
+                _ => unreachable!("recreate only returns Recreated or Failed"),
+            }
+        }
         Err(SendUpdateError::OldRevId) => match asset_entry_ref.clone() {
             None => Err("rev_id rejected as stale but no entry ref is known".to_string()),
             Some(stale_ref) => match resolve_stale_rev(
@@ -2224,6 +2609,14 @@ async fn sync_up_data_file(
             .await
             {
                 StaleRevResolution::Written(entry) => Ok(entry),
+                StaleRevResolution::Recreated(entry) => {
+                    warnln!(
+                        io,
+                        "'{}' was deleted remotely but has local changes; recreated it.",
+                        asset_name
+                    );
+                    Ok(entry)
+                }
                 StaleRevResolution::Forked(fork_entry) => {
                     return finish_fork(
                         io,
@@ -2247,6 +2640,8 @@ async fn sync_up_data_file(
     match write_result {
         Ok(asset_entry) => {
             // Update xattrs with new entry info
+            // Needed for move detection and .haisync reconciliation
+            let _ = xattr_set(file_path, "asset_name", &asset_entry.name);
             let _ = xattr_set(file_path, "rev_id", &asset_entry.asset.rev_id);
             let _ = xattr_set(file_path, "entry_id", &asset_entry.entry_id);
             if let Some(hash) = &asset_entry.asset.hash {
@@ -2290,6 +2685,9 @@ async fn sync_up_data_file(
 enum SendUpdateError {
     /// Replace rejected because our rev_id is no longer the latest.
     OldRevId,
+    /// Replace rejected because the asset-chain's latest entry is marked
+    /// deleted.
+    EntryDeleted,
     Other(String),
 }
 
@@ -2324,6 +2722,9 @@ async fn send_asset_update(
         Ok(Err(AssetSaveError::Replace(api::client::RequestError::Route(
             AssetReplaceError::OldRevId,
         )))) => Err(SendUpdateError::OldRevId),
+        Ok(Err(AssetSaveError::Replace(api::client::RequestError::Route(
+            AssetReplaceError::BadEntryId,
+        )))) => Err(SendUpdateError::EntryDeleted),
         Ok(Err(e)) => Err(SendUpdateError::Other(format!("Asset save error: {}", e))),
         Err(e) => Err(SendUpdateError::Other(format!(
             "Reply channel error: {}",
@@ -2334,18 +2735,20 @@ async fn send_asset_update(
 
 enum StaleRevResolution {
     Written(AssetEntry),
+    /// Asset was deleted remotely, but local file recreates it.
+    Recreated(AssetEntry),
     Forked(AssetEntry),
     Failed(String),
 }
 
-/// Called when a replace was rejected because the remote has a newer revision
-/// than the one we last synced.
+/// Handler for when a replace was rejected with OldRevId (stale revision).
 ///
 /// - If the remote content hash still equals the one we last synced, the new
 ///   revision(s) were non-content changes (metadata, ACL, ...). Safe to
 ///   overwrite: retry against the current rev_id.
-/// - Otherwise it's a real conflict: fork from our stale revision so both
+/// - Otherwise, it's a real conflict: fork from our stale revision so both
 ///   versions survive.
+/// - If remote was deleted, recreate it.
 async fn resolve_stale_rev(
     update_asset_tx: &tokio::sync::mpsc::Sender<WorkerAssetMsg>,
     api_client: &HaiClient,
@@ -2355,11 +2758,9 @@ async fn resolve_stale_rev(
     file_contents: Vec<u8>,
     akm_info: Option<asset_crypt::AssetKeyMaterial>,
 ) -> StaleRevResolution {
-    let head = match api_client
-        .asset_get(AssetGetArg::new(asset_name.to_string()))
-        .await
-    {
-        Ok(res) => res.entry,
+    // Get head rev of asset-chain (use entry_id to ensure correct chain).
+    let head = match latest_revision(api_client, &stale_ref.0).await {
+        Ok(rev) => rev,
         Err(e) => {
             return StaleRevResolution::Failed(format!(
                 "rev_id is stale and failed to fetch current revision: {}",
@@ -2367,7 +2768,20 @@ async fn resolve_stale_rev(
             ));
         }
     };
+    if matches!(head.op, AssetEntryOp::Delete) {
+        // Deleted after our replace was rejected (a deleted chain normally
+        // rejects with BadEntryId up front).
+        return recreate_after_delete(
+            update_asset_tx,
+            api_client,
+            asset_name,
+            file_contents,
+            akm_info,
+        )
+        .await;
+    }
 
+    let stale_ref_entry_id = stale_ref.0.clone();
     let content_unchanged = match (synced_server_hash, head.asset.hash.as_deref()) {
         (Some(synced), Some(current)) => synced.eq_ignore_ascii_case(current),
         _ => false,
@@ -2380,7 +2794,7 @@ async fn resolve_stale_rev(
             current_rev_id=%head.asset.rev_id,
             "sync_up: stale rev_id but content unchanged; overwriting");
         (
-            (head.entry_id.clone(), head.asset.rev_id.clone()),
+            (stale_ref.0.clone(), head.asset.rev_id.clone()),
             ReplaceConflictPolicy::Reject,
         )
     } else {
@@ -2397,8 +2811,8 @@ async fn resolve_stale_rev(
         api_client,
         asset_name,
         Some(entry_ref),
-        file_contents,
-        akm_info,
+        file_contents.clone(),
+        akm_info.clone(),
         policy,
     )
     .await
@@ -2408,6 +2822,120 @@ async fn resolve_stale_rev(
         Err(SendUpdateError::OldRevId) => StaleRevResolution::Failed(
             "remote changed again during sync; re-run to retry".to_string(),
         ),
+        // Deleted between our lookup and the retry
+        Err(SendUpdateError::EntryDeleted) => {
+            recreate_deleted_asset(
+                update_asset_tx,
+                api_client,
+                asset_name,
+                &stale_ref_entry_id,
+                file_contents,
+                akm_info,
+            )
+            .await
+        }
+        Err(SendUpdateError::Other(e)) => StaleRevResolution::Failed(e),
+    }
+}
+
+/// Latest revision of the chain identified by `entry_id`.
+///
+/// Unlike a name lookup (asset/get), this returns the delete revision for
+/// deleted assets.
+async fn latest_revision(
+    api_client: &HaiClient,
+    entry_id: &str,
+) -> Result<AssetRevision, api::client::RequestError<crate::api::types::asset::AssetRevisionGetError>>
+{
+    use crate::api::types::asset::{AssetRevisionGetArg, EntryRef};
+    api_client
+        .asset_revision_get(AssetRevisionGetArg::new(EntryRef::EntryId(
+            entry_id.to_string(),
+        )))
+        .await
+        .map(|res| res.revision)
+}
+
+/// Handler for when replace is rejected with BadEntryId.
+///
+/// That typically means the chain ended in a delete so the valid
+/// (entry_id, rev_id) is rejected. But, could be due to other long-tail
+/// reasons too (corrupted xattr).
+///
+/// Only recreates if deletion is confirmed via revision check.
+///
+/// Returns `StaleRevResolution::Recreated` or `StaleRevResolution:Failed`.
+async fn recreate_deleted_asset(
+    update_asset_tx: &tokio::sync::mpsc::Sender<WorkerAssetMsg>,
+    api_client: &HaiClient,
+    asset_name: &str,
+    entry_id: &str,
+    file_contents: Vec<u8>,
+    akm_info: Option<asset_crypt::AssetKeyMaterial>,
+) -> StaleRevResolution {
+    use crate::api::types::asset::AssetRevisionGetError;
+    match latest_revision(api_client, entry_id).await {
+        Ok(rev) if matches!(rev.op, AssetEntryOp::Delete) => {
+            recreate_after_delete(
+                update_asset_tx,
+                api_client,
+                asset_name,
+                file_contents,
+                akm_info,
+            )
+            .await
+        }
+        Ok(rev) => StaleRevResolution::Failed(format!(
+            "replace rejected (bad entry id) but entry isn't deleted (latest op: {:?}); not overwriting",
+            rev.op
+        )),
+        Err(api::client::RequestError::Route(AssetRevisionGetError::BadEntryRef)) => {
+            StaleRevResolution::Failed(
+                "file's sync info refers to an unknown asset entry; not overwriting. \
+                 Remove the file's hai xattrs to treat it as a new file."
+                    .to_string(),
+            )
+        }
+        Err(e) => StaleRevResolution::Failed(format!(
+            "replace rejected (bad entry id) and failed to check entry: {}",
+            e
+        )),
+    }
+}
+
+/// Handler for when the remote asset was deleted but we have local edits.
+///
+/// To preserve the local edits (same behavior as sync-down), we recreate the
+/// asset with the same name. `entry_id` will change.
+///
+/// Returns `StaleRevResolution::Recreated` or `StaleRevResolution::Failed`.
+async fn recreate_after_delete(
+    update_asset_tx: &tokio::sync::mpsc::Sender<WorkerAssetMsg>,
+    api_client: &HaiClient,
+    asset_name: &str,
+    file_contents: Vec<u8>,
+    akm_info: Option<asset_crypt::AssetKeyMaterial>,
+) -> StaleRevResolution {
+    tracing::debug!(%asset_name, "sync_up: asset deleted remotely; recreating");
+    match send_asset_update(
+        update_asset_tx,
+        api_client,
+        asset_name,
+        None,
+        file_contents,
+        akm_info,
+        ReplaceConflictPolicy::Reject,
+    )
+    .await
+    {
+        Ok(entry) => StaleRevResolution::Recreated(entry),
+        Err(SendUpdateError::OldRevId | SendUpdateError::EntryDeleted) => {
+            // Only possible if the async writer replaced via a cached entry
+            // ref (asset open in an editor this session).
+            StaleRevResolution::Failed(
+                "deleted remotely; failed to recreate (is it open in an editor?)".to_string(),
+            )
+        }
         Err(SendUpdateError::Other(e)) => StaleRevResolution::Failed(e),
     }
 }
@@ -2576,6 +3104,12 @@ async fn finish_fork(
             .await
         {
             Ok(res) => entries.push(res.entry),
+            Err(api::client::RequestError::Route(
+                crate::api::types::asset::AssetGetError::BadName,
+            )) => {
+                // Deleted remotely already
+                tracing::debug!(%name, "finish_fork: asset gone remotely");
+            }
             Err(e) => warnln!(io, "failed to fetch '{}' after fork: {}", name, e),
         }
     }
@@ -2891,6 +3425,8 @@ async fn sync_up_move(
                     update_asset_tx,
                     file_path,
                     new_asset_name,
+                    // Move just set the xattrs
+                    None,
                     false,
                     dry_run,
                     debug,
@@ -2969,6 +3505,7 @@ pub async fn sync_up_pairs(
                     update_asset_tx_clone,
                     &file_path,
                     &asset_name,
+                    None,
                     sync_new_files,
                     dry_run,
                     debug,
