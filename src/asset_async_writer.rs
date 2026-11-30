@@ -314,7 +314,8 @@ pub async fn worker_update_asset(
                                 }
                             }
                             Err(e) => {
-                                let error_msg = format!("failed to put asset: {}", e);
+                                let error_msg =
+                                    format!("failed to put asset '{}': {}", asset_name, e);
                                 errorln!(out, "{}", error_msg);
                                 asset_errors
                                     .entry(asset_name.clone())

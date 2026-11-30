@@ -4649,6 +4649,7 @@ pub async fn process_cmd(
                     max_concurrent_uploads: 10,
                     debug,
                     dry_run,
+                    rejected_names: None,
                 },
             )
             .await
@@ -4767,6 +4768,7 @@ pub async fn process_cmd(
                     max_concurrent_uploads: 1,
                     debug,
                     dry_run: true,
+                    rejected_names: None,
                 },
             )
             .await
@@ -8827,7 +8829,16 @@ async fn session_check_asset_list_access(
     session: &SessionState,
     prefix: &str,
 ) -> bool {
-    let Some(perms) = session_access_perms(session) else {
+    check_asset_list_access(io, api_client, session.access.as_ref(), prefix).await
+}
+
+async fn check_asset_list_access(
+    io: &Io,
+    api_client: &HaiClient,
+    perms_opt: Option<&Vec<access::Perm>>,
+    prefix: &str,
+) -> bool {
+    let Some(perms) = perms_opt.map(|v| v.iter().collect::<Vec<_>>()) else {
         return true;
     };
     match access::access_perm_for_asset_list_prefix_request(api_client, prefix, &perms).await {
@@ -8860,12 +8871,25 @@ async fn session_check_asset_prefix_access(
     read: bool,
     write: bool,
 ) -> bool {
-    if session_is_unrestricted(session) {
-        return true;
-    }
-    let Some(perms) = session_access_perms(session) else {
+    check_asset_prefix_access(io, api_client, session.access.as_ref(), prefix, read, write).await
+}
+
+/// Session-independent `session_check_asset_prefix_access` (for non-REPL
+/// modes like `hai bisync`). `perms_opt=None` means unrestricted.
+pub async fn check_asset_prefix_access(
+    io: &Io,
+    api_client: &HaiClient,
+    perms_opt: Option<&Vec<access::Perm>>,
+    prefix: &str,
+    read: bool,
+    write: bool,
+) -> bool {
+    let Some(perms) = perms_opt.map(|v| v.iter().collect::<Vec<_>>()) else {
         return true;
     };
+    if perms.iter().any(|p| matches!(p, access::Perm::Everything)) {
+        return true;
+    }
     if access::ASSET_PREFIX_PERM_EXCLUDED_PATHS
         .iter()
         .any(|excluded| excluded.starts_with(prefix))
@@ -8877,7 +8901,7 @@ async fn session_check_asset_prefix_access(
         );
         return false;
     }
-    if !session_check_asset_list_access(io, api_client, session, prefix).await {
+    if !check_asset_list_access(io, api_client, perms_opt, prefix).await {
         return false;
     }
     for (needed, req, label) in [

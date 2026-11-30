@@ -29,6 +29,73 @@ use crate::{errorln, outln, warnln};
 const HAISYNC_FILENAME: &str = ".haisync";
 const METADATA_EXTENSION: &str = ".metadata";
 
+/// True if a file/folder name should never be synced up (and changes to it
+/// should be ignored by file-watchers).
+///
+/// - Dotfiles (incl. `.haisync`, `.git`, `.DS_Store`, `._*`, vim `.swp`,
+///   emacs `.#lock`) except `.gitignore` & `.ignore`.
+/// - OS junk & editor/browser temp files.
+pub fn is_ignored_sync_name(name: &str) -> bool {
+    if name == HAISYNC_FILENAME {
+        return true;
+    }
+    if name.starts_with('.') {
+        return name != ".gitignore" && name != ".ignore";
+    }
+    const EXACT: &[&str] = &[
+        "Thumbs.db",
+        "ehthumbs.db",
+        "desktop.ini",
+        "Desktop.ini",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "Icon\r", // macOS custom folder icon
+        "4913",   // vim probe file
+    ];
+    const SUFFIXES: &[&str] = &[
+        "~", // backup files (emacs, gedit, ...)
+        ".swp",
+        ".swo",
+        ".swx",
+        ".kate-swp",
+        ".crdownload", // chrome partial download
+        ".part",       // firefox partial download
+    ];
+    EXACT.contains(&name)
+        || SUFFIXES.iter().any(|s| name.ends_with(s))
+        || name.starts_with("~$") // MS Office lock files
+        || (name.len() > 1 && name.starts_with('#') && name.ends_with('#')) // emacs autosave
+}
+
+/// What sync-down did to a single local file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncDownAction {
+    Created,
+    Updated,
+    /// Only the companion `.metadata` file was written.
+    MetadataUpdated,
+    Deleted,
+    /// Remote changed but the local file has unsynced changes; left as-is.
+    KeptLocal,
+    /// Nothing written (already in sync, or only xattrs refreshed).
+    Unchanged,
+}
+
+pub struct SyncDownResult {
+    /// Local path of the data file
+    pub file_path: String,
+    #[allow(dead_code)]
+    pub asset_name: String,
+    pub action: SyncDownAction,
+}
+
+#[derive(Default)]
+pub struct SyncDownReport {
+    pub results: Vec<SyncDownResult>,
+    /// Number of entries that failed (cursor isn't advanced if > 0)
+    pub failed: usize,
+}
+
 /// Represents the `.haisync` file that tracks sync state for a folder.
 ///
 /// This file is placed at the root of a synced folder.
@@ -293,6 +360,42 @@ pub async fn sync_down(
     max_concurrent_downloads: Option<usize>,
     debug: bool,
 ) -> Result<(), String> {
+    let report = sync_down_with_report(
+        io,
+        asset_blob_cache,
+        asset_keyring,
+        api_client,
+        recipient,
+        prefix,
+        target_path,
+        max_concurrent_downloads,
+        debug,
+        false,
+    )
+    .await?;
+    if report.failed > 0 {
+        return Err(format!("error: {} entries failed to sync", report.failed));
+    }
+    Ok(())
+}
+
+/// Like `sync_down` but reports what happened to each local file. Entry
+/// failures are counted in `failed` rather than returned as `Err`.
+///
+/// If `quiet`, progress chatter ("Already up to date.", ...) isn't printed.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_down_with_report(
+    io: &Io,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    asset_keyring: Arc<Mutex<AssetKeyring>>,
+    api_client: &HaiClient,
+    recipient: Option<KeyRecipient>,
+    prefix: Option<&str>,
+    target_path: &str,
+    max_concurrent_downloads: Option<usize>,
+    debug: bool,
+    quiet: bool,
+) -> Result<SyncDownReport, String> {
     //
     // Resolve .haisync state
     //
@@ -512,8 +615,10 @@ pub async fn sync_down(
 
                 return match e {
                     api::client::RequestError::Route(AssetEntryIterError::Empty) => {
-                        outln!(io, "[empty]");
-                        Ok(())
+                        if !quiet {
+                            outln!(io, "[empty]");
+                        }
+                        Ok(SyncDownReport::default())
                     }
                     _ => Err(format!("error: {}", e)),
                 };
@@ -537,14 +642,19 @@ pub async fn sync_down(
     }
 
     if entries.is_empty() && latest_cursor.is_some() {
-        outln!(io, "Already up to date.");
+        if !quiet {
+            outln!(io, "Already up to date.");
+        }
         if let Some(cursor) = latest_cursor {
-            haisync_state.cursor = Some(cursor);
-            if let Err(e) = haisync_state.write_to_dir(&sync_root) {
-                warnln!(io, "failed to write .haisync: {}", e);
+            // Avoid rewriting .haisync when nothing changed
+            if haisync_state.cursor.as_deref() != Some(cursor.as_str()) {
+                haisync_state.cursor = Some(cursor);
+                if let Err(e) = haisync_state.write_to_dir(&sync_root) {
+                    warnln!(io, "failed to write .haisync: {}", e);
+                }
             }
         }
-        return Ok(());
+        return Ok(SyncDownReport::default());
     }
 
     entries.retain(|entry| {
@@ -560,9 +670,11 @@ pub async fn sync_down(
             && entry.redactions.is_none()
     });
 
-    outln!(io, "Syncing {} entries...", entries.len());
+    if !quiet {
+        outln!(io, "Syncing {} entries...", entries.len());
+    }
 
-    let (_, failed) = sync_down_entries_inner(
+    let (_, failed, results) = sync_down_entries_inner(
         io,
         asset_blob_cache,
         asset_keyring,
@@ -609,10 +721,7 @@ pub async fn sync_down(
         sync_root=%sync_root.display(),
         "sync: wrote .haisync");
 
-    if failed > 0 {
-        return Err(format!("error: {} entries failed to sync", failed));
-    }
-    Ok(())
+    Ok(SyncDownReport { results, failed })
 }
 
 enum LocalAssetFileChangeStatus {
@@ -1086,6 +1195,7 @@ async fn sync_down_entries_inner(
         Option<tempfile::NamedTempFile>,
     )>,
     usize,
+    Vec<SyncDownResult>, // only populated when `persist` is set
 ) {
     let max_concurrent_downloads = max_concurrent_downloads.unwrap_or(10);
     let sources = match sync_source {
@@ -1210,11 +1320,23 @@ async fn sync_down_entries_inner(
                                 "deleting metadata");
                             let _ = tokio::fs::remove_file(metadata_final_path).await;
                         }
-                        return Ok((source, None, None));
+                        return Ok((
+                            source,
+                            None,
+                            None,
+                            SyncDownAction::Deleted,
+                            final_path.clone(),
+                        ));
                     }
                     LocalAssetFileSyncDownPolicy::AlreadySynced => {
                         // Already deleted locally, nothing to do
-                        return Ok((source, None, None));
+                        return Ok((
+                            source,
+                            None,
+                            None,
+                            SyncDownAction::Unchanged,
+                            final_path.clone(),
+                        ));
                     }
                     LocalAssetFileSyncDownPolicy::NoSyncDueToLocalChanges => {
                         warnln!(
@@ -1222,7 +1344,13 @@ async fn sync_down_entries_inner(
                             "Detected local changes to '{}'. Skipping deletion from remote.",
                             asset_final_path
                         );
-                        return Ok((source, None, None));
+                        return Ok((
+                            source,
+                            None,
+                            None,
+                            SyncDownAction::KeptLocal,
+                            final_path.clone(),
+                        ));
                     }
                 }
             }
@@ -1341,13 +1469,26 @@ async fn sync_down_entries_inner(
                     "Detected local changes to '{}'. Skipping sync from remote.",
                     final_path.as_deref().unwrap_or("<unknown>")
                 );
-                return Ok((source, None, None));
+                return Ok((
+                    source,
+                    None,
+                    None,
+                    SyncDownAction::KeptLocal,
+                    final_path.clone(),
+                ));
             } else if matches!(
                 asset_sync_down_policy,
                 LocalAssetFileSyncDownPolicy::AlreadySynced
             ) {
-                return Ok((source, None, None));
+                return Ok((
+                    source,
+                    None,
+                    None,
+                    SyncDownAction::Unchanged,
+                    final_path.clone(),
+                ));
             }
+            let existed_before = final_path.as_deref().is_some_and(|p| Path::new(p).exists());
 
             // Local content already matches the remote revision (i.e. new
             // revision was a non-content op). Nothing to download, but the
@@ -1488,9 +1629,11 @@ async fn sync_down_entries_inner(
                 }
             }
 
+            let mut data_written = false;
             let data_contents_temp_file = if let Some(asset_final_path) = final_path.clone()
                 && let Some(data_contents_temp_file) = data_contents_temp_file
             {
+                data_written = true;
                 let target_data_file = std::path::Path::new(&asset_final_path);
                 if let Some(parent) = target_data_file.parent()
                     && !parent.exists()
@@ -1523,9 +1666,11 @@ async fn sync_down_entries_inner(
                 }
             }
 
+            let mut metadata_written = false;
             let metadata_contents_temp_file = if let Some(metadata_final_path) = metadata_final_path
                 && let Some(metadata_contents_temp_file) = metadata_contents_temp_file
             {
+                metadata_written = true;
                 let target_metadata_file = std::path::Path::new(&metadata_final_path);
                 if let Some(parent) = target_metadata_file.parent()
                     && !parent.exists()
@@ -1545,7 +1690,24 @@ async fn sync_down_entries_inner(
                 metadata_contents_temp_file
             };
 
-            Ok((source, data_contents_temp_file, metadata_contents_temp_file))
+            let action = if data_written {
+                if existed_before {
+                    SyncDownAction::Updated
+                } else {
+                    SyncDownAction::Created
+                }
+            } else if metadata_written {
+                SyncDownAction::MetadataUpdated
+            } else {
+                SyncDownAction::Unchanged
+            };
+            Ok((
+                source,
+                data_contents_temp_file,
+                metadata_contents_temp_file,
+                action,
+                final_path,
+            ))
         });
 
         handles.push(handle);
@@ -1553,11 +1715,19 @@ async fn sync_down_entries_inner(
 
     // Wait for all downloads to complete
     let mut result = vec![];
+    let mut reports = vec![];
     let mut failed = 0;
     for handle in join_all(handles).await {
         match handle {
             Ok(inner_result) => match inner_result {
-                Ok((source, data_temp_file_opt, metadata_temp_file_opt)) => {
+                Ok((source, data_temp_file_opt, metadata_temp_file_opt, action, final_path)) => {
+                    if let Some(file_path) = final_path {
+                        reports.push(SyncDownResult {
+                            file_path,
+                            asset_name: source.asset_name.clone(),
+                            action,
+                        });
+                    }
                     result.push((source, data_temp_file_opt, metadata_temp_file_opt));
                 }
                 Err(e) => {
@@ -1573,7 +1743,7 @@ async fn sync_down_entries_inner(
         }
     }
 
-    (result, failed)
+    (result, failed, reports)
 }
 
 /// Sets universal xattrs for an asset file.
@@ -1718,6 +1888,9 @@ use crate::api::types::asset::{
 };
 use crate::asset_async_writer::{AssetSaveError, WorkerAssetMsg, WorkerAssetUpdate};
 
+/// Error for files with names incompatible with asset names (server rejected).
+pub const BAD_NAME_ERROR: &str = "name not accepted by the server";
+
 /// Result of a single file sync-up operation
 pub struct SyncUpResult {
     #[allow(dead_code)]
@@ -1746,6 +1919,10 @@ pub enum SyncUpAction {
     Deleted,
     Skipped,    // Hash unchanged
     SkippedNew, // New file but sync_new_files=false
+    /// The server rejected the asset name (e.g. whitespace in filename).
+    /// - `success: false` when first rejected (error set)
+    /// - `success: true` when skipped later.
+    SkippedBadName,
 }
 
 impl std::fmt::Display for SyncUpAction {
@@ -1760,11 +1937,14 @@ impl std::fmt::Display for SyncUpAction {
             }
             SyncUpAction::Skipped => write!(f, "Skipped (unchanged)"),
             SyncUpAction::SkippedNew => write!(f, "Skipped (new file)"),
+            SyncUpAction::SkippedBadName => write!(f, "Skipped ({})", BAD_NAME_ERROR),
         }
     }
 }
 
-/// Options for sync-up operation
+/// Asset names rejected by server.
+pub type RejectedNames = Arc<std::sync::Mutex<HashSet<String>>>;
+
 pub struct SyncUpOptions {
     pub sync_new_files: bool,
     /// Delete remote assets whose local files were deleted since last sync.
@@ -1778,6 +1958,9 @@ pub struct SyncUpOptions {
     pub max_concurrent_uploads: usize,
     pub debug: bool,
     pub dry_run: bool,
+    /// If set, names in it are skipped as they were rejected by the server.
+    /// Used to prevent retrying names already rejected.
+    pub rejected_names: Option<RejectedNames>,
 }
 
 /// Deleting at least this many files, when that's more than half of all
@@ -1794,6 +1977,7 @@ impl Default for SyncUpOptions {
             max_concurrent_uploads: 10,
             debug: false,
             dry_run: false,
+            rejected_names: None,
         }
     }
 }
@@ -2011,13 +2195,8 @@ pub async fn sync_up(
         .git_global(true)
         .git_exclude(true)
         .parents(true)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            if name == HAISYNC_FILENAME {
-                return false; // Never sync .haisync
-            }
-            !name.starts_with('.') || name == ".gitignore" || name == ".ignore"
-        })
+        // Never syncs .haisync, dotfiles, or OS/editor junk
+        .filter_entry(|e| !is_ignored_sync_name(&e.file_name().to_string_lossy()))
         .build();
 
     for entry in walker.filter_map(|e| e.ok()) {
@@ -2113,8 +2292,28 @@ pub async fn sync_up(
     // Process files with concurrency control
     let semaphore = Arc::new(Semaphore::new(options.max_concurrent_uploads));
     let mut handles = Vec::new();
+    let rejected_names = options.rejected_names.clone();
+    // Results for files skipped without a task
+    let mut skipped_results: Vec<SyncUpResult> = Vec::new();
 
     for (file_path, asset_name, is_metadata) in file_pairs {
+        // Rejected earlier: don't retry (also skips its `.metadata` file)
+        if let Some(rejected) = rejected_names.as_ref()
+            && rejected
+                .lock()
+                .map(|s| s.contains(&asset_name))
+                .unwrap_or(false)
+        {
+            skipped_results.push(SyncUpResult {
+                file_path,
+                asset_name,
+                action: SyncUpAction::SkippedBadName,
+                success: true,
+                error: None,
+                dry_run,
+            });
+            continue;
+        }
         let io_clone = io.clone();
         let asset_blob_cache_clone = asset_blob_cache.clone();
         let asset_keyring_clone = asset_keyring.clone();
@@ -2221,6 +2420,16 @@ pub async fn sync_up(
             }
         }
     }
+    if let Some(rejected) = rejected_names.as_ref()
+        && let Ok(mut set) = rejected.lock()
+    {
+        for r in &results {
+            if matches!(r.action, SyncUpAction::SkippedBadName) && !r.success && !r.dry_run {
+                set.insert(r.asset_name.clone());
+            }
+        }
+    }
+    results.extend(skipped_results);
 
     //
     // Deletes (after uploads; candidates already exclude moves)
@@ -2257,7 +2466,8 @@ pub async fn sync_up(
     if !dry_run && let Some((sync_root, mut state, is_new)) = haisync {
         for res in results.iter().filter(|r| r.success) {
             match &res.action {
-                SyncUpAction::Deleted | SyncUpAction::SkippedNew => {}
+                SyncUpAction::Deleted | SyncUpAction::SkippedNew | SyncUpAction::SkippedBadName => {
+                }
                 SyncUpAction::Forked { original_name } => {
                     state.reconcile_file(&sync_root, &res.asset_name);
                     state.reconcile_file(&sync_root, original_name);
@@ -2566,6 +2776,16 @@ async fn sync_up_data_file(
 
     let write_result: Result<AssetEntry, String> = match first_attempt {
         Ok(entry) => Ok(entry),
+        Err(SendUpdateError::BadName) => {
+            return SyncUpResult {
+                file_path: file_path.to_string(),
+                asset_name: asset_name.to_string(),
+                action: SyncUpAction::SkippedBadName,
+                success: false,
+                error: Some(BAD_NAME_ERROR.to_string()),
+                dry_run: false,
+            };
+        }
         Err(SendUpdateError::Other(e)) => Err(e),
         Err(SendUpdateError::EntryDeleted) => {
             // A replace was attempted, so the entry ref exists
@@ -2688,7 +2908,20 @@ enum SendUpdateError {
     /// Replace rejected because the asset-chain's latest entry is marked
     /// deleted.
     EntryDeleted,
+    /// Put rejected: the server doesn't accept the asset name.
+    BadName,
     Other(String),
+}
+
+impl SendUpdateError {
+    fn message(self) -> String {
+        match self {
+            SendUpdateError::OldRevId => "stale revision".to_string(),
+            SendUpdateError::EntryDeleted => "deleted remotely".to_string(),
+            SendUpdateError::BadName => BAD_NAME_ERROR.to_string(),
+            SendUpdateError::Other(e) => e,
+        }
+    }
 }
 
 /// Sends a write through the async writer and waits for the result.
@@ -2725,6 +2958,9 @@ async fn send_asset_update(
         Ok(Err(AssetSaveError::Replace(api::client::RequestError::Route(
             AssetReplaceError::BadEntryId,
         )))) => Err(SendUpdateError::EntryDeleted),
+        Ok(Err(AssetSaveError::Put(api::client::RequestError::Route(
+            crate::api::types::asset::AssetPutError::BadName,
+        )))) => Err(SendUpdateError::BadName),
         Ok(Err(e)) => Err(SendUpdateError::Other(format!("Asset save error: {}", e))),
         Err(e) => Err(SendUpdateError::Other(format!(
             "Reply channel error: {}",
@@ -2834,7 +3070,9 @@ async fn resolve_stale_rev(
             )
             .await
         }
-        Err(SendUpdateError::Other(e)) => StaleRevResolution::Failed(e),
+        Err(e @ (SendUpdateError::Other(_) | SendUpdateError::BadName)) => {
+            StaleRevResolution::Failed(e.message())
+        }
     }
 }
 
@@ -2936,7 +3174,9 @@ async fn recreate_after_delete(
                 "deleted remotely; failed to recreate (is it open in an editor?)".to_string(),
             )
         }
-        Err(SendUpdateError::Other(e)) => StaleRevResolution::Failed(e),
+        Err(e @ (SendUpdateError::Other(_) | SendUpdateError::BadName)) => {
+            StaleRevResolution::Failed(e.message())
+        }
     }
 }
 
@@ -3114,7 +3354,7 @@ async fn finish_fork(
         }
     }
     let local_dir_str = local_dir.to_string_lossy().to_string();
-    let (_, failed) = Box::pin(sync_down_entries_inner(
+    let (_, failed, _) = Box::pin(sync_down_entries_inner(
         io,
         asset_blob_cache,
         asset_keyring,
@@ -3437,6 +3677,23 @@ async fn sync_up_move(
             }
 
             results
+        }
+        Err(api::client::RequestError::Route(
+            crate::api::types::asset::AssetMoveError::TargetBadName,
+        )) => {
+            // Renamed locally to a name the server doesn't accept. The
+            // remote asset keeps its old name.
+            vec![SyncUpResult {
+                file_path: file_path.to_string(),
+                asset_name: new_asset_name.to_string(),
+                action: SyncUpAction::SkippedBadName,
+                success: false,
+                error: Some(format!(
+                    "{} (remote asset is still '{}')",
+                    BAD_NAME_ERROR, old_asset_name
+                )),
+                dry_run: false,
+            }]
         }
         Err(e) => {
             vec![SyncUpResult {

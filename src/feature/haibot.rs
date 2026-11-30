@@ -16,6 +16,7 @@ use crate::api::types::asset::AssetEntry;
 use crate::asset_cache::AssetBlobCache;
 use crate::feature::asset_crypt::{self, KeyRecipient};
 use crate::feature::asset_keyring::AssetKeyring;
+use crate::feature::daemon;
 use crate::io::{Io, Out};
 use crate::{config, db};
 use crate::{errorln, outln, warnln};
@@ -94,7 +95,7 @@ pub async fn start_bot(
     // Only check for existing process if we're not the spawned daemon
     if !is_daemon_child {
         if let Some(pid) = read_pid() {
-            if is_process_running(pid).await {
+            if daemon::is_process_running(pid).await {
                 errorln!(io, "Bot is already running (PID: {})", pid);
                 return Ok(());
             }
@@ -105,7 +106,7 @@ pub async fn start_bot(
     // non-interactively.
     {
         let api_client = crate::session::mk_api_client_from_account(account.as_ref());
-        if let Err(e) = ensure_primary_decrypt_key_unlocked(
+        if let Err(e) = daemon::ensure_primary_decrypt_key_unlocked(
             io,
             &api_client,
             asset_blob_cache.clone(),
@@ -144,66 +145,10 @@ pub async fn start_bot(
     Ok(())
 }
 
-/// Verify that the user's primary decryption key can be unlocked without a
-/// password prompt (i.e. via the OS keyring / Secure Enclave). The key is left
-/// unlocked in `asset_keyring` on success.
-async fn ensure_primary_decrypt_key_unlocked(
-    io: &Io,
-    api_client: &HaiClient,
-    asset_blob_cache: Arc<AssetBlobCache>,
-    asset_keyring: Arc<Mutex<AssetKeyring>>,
-    username: Option<&str>,
-) -> Result<(), String> {
-    let Some(username) = username else {
-        warnln!(
-            io,
-            "No account active: encrypted job configs will not be readable"
-        );
-        return Ok(());
-    };
-    let recipient = KeyRecipient::User(username.to_string());
-    let enc_key_info = match asset_crypt::get_encryption_key(
-        asset_blob_cache.clone(),
-        api_client,
-        &recipient,
-        None,
-    )
-    .await
-    {
-        Ok(Some(info)) => info,
-        Ok(None) => {
-            warnln!(
-                io,
-                "No encryption key set up for {}: job configs and cursors will be unencrypted",
-                username
-            );
-            return Ok(());
-        }
-        Err(e) => {
-            return Err(format!("failed to fetch primary encryption key: {}", e));
-        }
-    };
-    let rec_key_id_parts = enc_key_info.recipient_key_id_parts();
-    if asset_keyring
-        .lock()
-        .await
-        .can_unlock_decrypt_key(asset_blob_cache, api_client, &rec_key_id_parts)
-        .await
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "primary decryption key {} is locked; unlock it in the REPL with a persistent \
-             password store (OS keyring) enabled, then retry",
-            rec_key_id_parts.recipient_key_id()
-        ))
-    }
-}
-
 pub async fn stop_bot(out: &Out) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(pid) = read_pid() {
-        if is_process_running(pid).await {
-            kill_process(pid, false).await?;
+        if daemon::is_process_running(pid).await {
+            daemon::kill_process(pid, false).await?;
             outln!(out, "Stopped bot (PID: {})", pid);
         } else {
             outln!(out, "Bot was not running");
@@ -221,54 +166,9 @@ pub async fn stop_bot(out: &Out) -> Result<(), Box<dyn std::error::Error>> {
 // Process management
 //
 
-async fn kill_process(pid: u32, force: bool) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(unix)]
-    {
-        let signal = if force { "-9" } else { "-TERM" };
-        let output = Command::new("kill")
-            .args([signal, &pid.to_string()])
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            return Err(format!(
-                "Failed to kill process: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        let pid_str = pid.to_string();
-        let mut args = vec!["/PID", pid_str.as_str()];
-        if force {
-            args.push("/F");
-        }
-
-        let output = Command::new("taskkill").args(&args).output().await?; // <-- added .await
-
-        // If graceful failed, try forceful on Windows
-        if !output.status.success() && !force {
-            return Box::pin(kill_process(pid, true)).await; // <-- added .await
-        }
-
-        if !output.status.success() {
-            return Err(format!(
-                "Failed to kill process: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-    }
-
-    Ok(())
-}
-
 pub async fn bot_status(out: &Out) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(pid) = read_pid() {
-        if is_process_running(pid).await {
+        if daemon::is_process_running(pid).await {
             outln!(out, "Bot is running (PID: {})", pid);
         } else {
             outln!(out, "Bot is not running (stale PID file)");
@@ -281,28 +181,6 @@ pub async fn bot_status(out: &Out) -> Result<(), Box<dyn std::error::Error>> {
 
 fn read_pid() -> Option<u32> {
     read_to_string(get_pid_file()).ok()?.trim().parse().ok()
-}
-
-async fn is_process_running(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .output()
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(windows)]
-    {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", pid), "/NH"])
-            .output()
-            .await
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
-            .unwrap_or(false)
-    }
 }
 
 #[cfg(not(windows))]

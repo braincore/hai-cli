@@ -165,6 +165,25 @@ enum CliSubcommand {
         #[command(subcommand)]
         command: BotSubcommand,
     },
+    /// Continuously two-way sync asset prefixes with local folders.
+    Bisync {
+        /// A remote asset prefix (treated as a folder) and a local folder.
+        /// Repeat for multiple pairs.
+        #[arg(
+            short = 's',
+            long = "sync",
+            num_args = 2,
+            value_names = ["PREFIX", "PATH"],
+            action = clap::ArgAction::Append,
+            required = true
+        )]
+        sync: Vec<String>,
+        /// Machine-readable mode for a controlling process: JSON Lines
+        /// events on stdout, JSON commands on stdin (EOF = stop). See
+        /// `asset_bisync` module docs for the protocol.
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -377,6 +396,23 @@ async fn main() -> process::ExitCode {
                 return process::ExitCode::from(0);
             }
         }
+    } else if let Some(CliSubcommand::Bisync { sync, json }) = args.subcommand {
+        let sync_pairs: Vec<(String, String)> = sync
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| (c[0].clone(), c[1].clone()))
+            .collect();
+        let code = feature::asset_bisync::cli_main(
+            sync_pairs,
+            args.user,
+            config_path_override.as_deref(),
+            access,
+            args.debug,
+            json,
+            &mut ctrlc_handler,
+        )
+        .await;
+        return process::ExitCode::from(code);
     } else if let Some(CliSubcommand::Login { login_id }) = args.subcommand {
         let account_login_cmd = format!("/account-login {}", login_id);
         (
