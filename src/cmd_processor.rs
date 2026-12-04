@@ -5343,9 +5343,8 @@ pub async fn process_cmd(
                     return ProcessCmdResult::loop_next();
                 }
             };
-            use crate::ai_provider::util::run_jaq;
 
-            let metadata = match run_jaq(&filter, &md_json) {
+            let metadata = match crate::jaq_helper::run_jaq(&filter, &md_json) {
                 Ok(metadata) => metadata,
                 Err(e) => {
                     errorln!(io, "failed to run jq filter: {}", e);

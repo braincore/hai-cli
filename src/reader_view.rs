@@ -242,8 +242,8 @@ fn run_step(step: &Step, input: &str) -> Result<String, String> {
         Engine::Jq => {
             let json: Value = serde_json::from_str(input)
                 .map_err(|e| format!("jq: input is not valid JSON: {}", e))?;
-            let out = crate::ai_provider::util::run_jaq(&step.expr, &json)
-                .map_err(|e| format!("jq: {}", e))?;
+            let out =
+                crate::jaq_helper::run_jaq(&step.expr, &json).map_err(|e| format!("jq: {}", e))?;
             Ok(match out {
                 // Simplify a JSON string to raw text
                 Value::String(s) => s,

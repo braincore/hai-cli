@@ -42,6 +42,7 @@ mod db;
 mod feature;
 mod io;
 mod io_ws;
+mod jaq_helper;
 mod line_editor;
 mod loader;
 mod logging;

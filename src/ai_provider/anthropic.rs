@@ -8,11 +8,12 @@ use tokio_util::sync::CancellationToken;
 use crate::ai_provider::{
     AiProviderResponse,
     usage::{TokenUsage, merge_usage_json},
-    util::{JsonObjectAccumulator, TextAccumulator, remove_nulls, run_jaq},
+    util::{JsonObjectAccumulator, TextAccumulator, remove_nulls},
 };
 use crate::chat;
 use crate::config;
 use crate::ctrlc_handler::CtrlcHandler;
+use crate::jaq_helper::run_jaq;
 use crate::{errorln, io::Out, out, outln};
 
 //

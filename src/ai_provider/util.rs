@@ -1,4 +1,3 @@
-use jaq_interpret::{Ctx, FilterT, ParseCtx, RcIter, Val};
 use serde_json::Value;
 use std::io;
 
@@ -9,29 +8,6 @@ use crate::{errorln, io::Out, out, outln};
 pub fn remove_nulls(json: &mut Value) {
     if let Value::Object(map) = json {
         map.retain(|_, v| !v.is_null());
-    }
-}
-
-pub fn run_jaq(query: &str, input: &Value) -> Result<Value, String> {
-    let mut ctx = ParseCtx::new(Vec::new());
-    ctx.insert_natives(jaq_core::core());
-    ctx.insert_defs(jaq_std::std());
-    let (f, errs) = jaq_parse::parse(query, jaq_parse::main());
-    if !errs.is_empty() {
-        let error_message = errs
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(error_message);
-    }
-    let f = ctx.compile(f.unwrap());
-    let inputs = RcIter::new(core::iter::empty());
-    let mut out = f.run((Ctx::new([], &inputs), Val::from(input.clone())));
-    match out.next() {
-        Some(Ok(val)) => Ok(val.into()),
-        Some(Err(e)) => Err(e.to_string()),
-        None => Ok(Value::Null),
     }
 }
 
