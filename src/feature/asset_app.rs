@@ -291,6 +291,8 @@ pub fn get_asset_app_url(
     }
 }
 
+// --
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OpenWithHandler {
@@ -302,8 +304,16 @@ pub struct OpenWithEntry {
     pub handler: OpenWithHandler,
 }
 
+pub const OPEN_WITH_MD_KEY: &str = "open_with";
+pub const FORMAT_DOC_OPEN_WITH_MD_KEY: &str = "format_open_with";
+const FORMAT_DOC_KEY: &str = crate::reader_view::FORMAT_DOC_KEY;
+
 pub fn get_open_with_entries(md: &serde_json::Value) -> Option<Vec<OpenWithEntry>> {
-    let open_with_entries = md.get("open_with")?;
+    get_open_with_entries_for_key(md, OPEN_WITH_MD_KEY)
+}
+
+fn get_open_with_entries_for_key(md: &serde_json::Value, key: &str) -> Option<Vec<OpenWithEntry>> {
+    let open_with_entries = md.get(key)?;
     let arr = open_with_entries.as_array()?;
 
     let entries: Vec<OpenWithEntry> = arr
@@ -318,11 +328,44 @@ pub fn get_open_with_entries(md: &serde_json::Value) -> Option<Vec<OpenWithEntry
     }
 }
 
+/// Fetches the `format_open_with` entries from the metadata of the asset's
+/// `format_doc` (if any).
+///
+/// Fetch/parse errors are treated as having no entries.
+async fn get_format_doc_open_with_entries(
+    md: &serde_json::Value,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    api_client: &HaiClient,
+    access: Option<&[&crate::feature::access::Perm]>,
+) -> Option<Vec<OpenWithEntry>> {
+    let format_doc = md.get(FORMAT_DOC_KEY)?.as_str()?;
+    let (md_bytes, _) = crate::asset_reader::get_only_asset_metadata(
+        asset_blob_cache,
+        api_client,
+        format_doc,
+        false,
+        access,
+    )
+    .await
+    .ok()?;
+    let format_doc_md: serde_json::Value = serde_json::from_slice(&md_bytes?).ok()?;
+    get_open_with_entries_for_key(&format_doc_md, FORMAT_DOC_OPEN_WITH_MD_KEY)
+}
+
 /// Currently, best match is simply the first entry.
-pub fn get_best_match_open_with_entry(md: &serde_json::Value) -> Option<OpenWithEntry> {
+///
+/// Precedence: asset's `open_with` > format_doc's `format_open_with`.
+pub async fn get_best_match_open_with_entry(
+    md: &serde_json::Value,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    api_client: &HaiClient,
+    access: Option<&[&crate::feature::access::Perm]>,
+) -> Option<OpenWithEntry> {
     if let Some(open_with_entries) = get_open_with_entries(md) {
-        open_with_entries.into_iter().next()
-    } else {
-        None
+        return open_with_entries.into_iter().next();
     }
+    get_format_doc_open_with_entries(md, asset_blob_cache, api_client, access)
+        .await?
+        .into_iter()
+        .next()
 }

@@ -6211,37 +6211,39 @@ pub async fn process_cmd(
             };
             let asset_name = resolve_asset_name(&io.out, &asset_name, session).await;
 
+            let access_vec = session
+                .access
+                .as_ref()
+                .map(|v| v.iter().collect::<Vec<_>>());
             let default_asset_app = match asset_reader::get_only_asset_metadata(
                 asset_blob_cache.clone(),
                 &api_client,
                 &asset_name,
                 false,
-                session
-                    .access
-                    .as_ref()
-                    .map(|v| v.iter().collect::<Vec<_>>())
-                    .as_deref(),
+                access_vec.as_deref(),
             )
             .await
             {
-                Ok((md_contents, _asset_entry)) => md_contents.as_ref().and_then(|md| {
-                    let contents: std::borrow::Cow<'_, str> = String::from_utf8_lossy(md);
-                    let json: serde_json::Value = serde_json::from_str(&contents).ok()?;
-                    let open_with_entry =
-                        crate::feature::asset_app::get_best_match_open_with_entry(&json);
-                    if let Some(crate::feature::asset_app::OpenWithEntry {
-                        handler:
+                Ok((md_contents, _asset_entry)) => {
+                    let json = md_contents
+                        .as_deref()
+                        .and_then(|md| serde_json::from_slice::<serde_json::Value>(md).ok());
+                    match json {
+                        Some(json) => crate::feature::asset_app::get_best_match_open_with_entry(
+                            &json,
+                            asset_blob_cache.clone(),
+                            &api_client,
+                            access_vec.as_deref(),
+                        )
+                        .await
+                        .map(|entry| match entry.handler {
                             crate::feature::asset_app::OpenWithHandler::AssetApp {
                                 asset_name: asset_app_name,
-                            },
-                        ..
-                    }) = open_with_entry
-                    {
-                        Some(asset_app_name)
-                    } else {
-                        None
+                            } => asset_app_name,
+                        }),
+                        None => None,
                     }
-                }),
+                }
                 Err(e) => match e {
                     asset_reader::GetAssetError::AccessDenied => {
                         errorln!(io, "access denied to asset metadata");
