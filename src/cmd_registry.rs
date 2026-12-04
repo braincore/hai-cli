@@ -412,6 +412,10 @@ const OPT_N: Opt = flag(
     "Show line numbers (handy when asking for patches or referring to specific lines)",
 );
 const OPT_HQ: Opt = flag("hq", "For images, load the high-res version");
+const OPT_READER_VIEW: Opt = flag(
+    "reader",
+    "Apply the reader view to prune content to essential knowledge with no intention of writing back.",
+);
 const OPT_CACHE: Opt = flag("cache", "Cache the result for the next execution");
 const OPT_ACCENT_DANGER: Opt = flag("danger", "Render with the danger accent color");
 const OPT_ACCENT_WARN: Opt = flag("warn", "Render with the warn accent color");
@@ -852,6 +856,11 @@ Referencing assets by ID: use `/asset-list.full` to find an asset's ID. The ID
 is a stable reference even if the asset is moved or renamed. Reference it in
 any command that takes an asset name by prefixing it with `:`, e.g.
 `/asset-read :<ID>` or `/asset-md-get :<ID>`.";
+
+pub const ASSET_READER_VIEW_DOC: &str = "\
+The reader view, when available, extracts essential knowledge from an asset
+while reducing token count. The filter is defined in the `reader_view` metadata
+key of the asset or the asset indicated by `format_doc`.";
 
 pub const HAI_SCHEME_DOC: &str = "\
 If the io-backend is a websocket, you can make asset references
@@ -1606,7 +1615,7 @@ add it to the toolbox.
             Doc::new("Load assets into the conversation").more("Supports text files, PNG/JPG images, and PDFs"),
         )
         .alias(&["read"])
-        .with_opts(&[OPT_N, OPT_HQ])
+        .with_opts(&[OPT_N, OPT_HQ, OPT_READER_VIEW])
         .with_traits(Traits::NONE.assets_ro()),
     ),
     Entry::Cmd(
@@ -1640,7 +1649,7 @@ add it to the toolbox.
             Doc::new("Load assets into the conversation and print them").more("Supports text files, PNG/JPG images, and PDFs"),
         )
         .alias(&["cat"])
-        .with_opts(&[OPT_N, OPT_HQ])
+        .with_opts(&[OPT_N, OPT_HQ, OPT_READER_VIEW])
         .with_traits(Traits::NONE.net().assets_ro()),
     ),
     Entry::Cmd(
@@ -2210,6 +2219,7 @@ add it to the toolbox.
     ),
     note(ATTACHMENTS_DOC, &[Anchor::Family("asset")]),
     note(ASSET_ID_DOC, &[Anchor::Family("asset")]),
+    note(ASSET_READER_VIEW_DOC, &[Anchor::Family("asset")]),
     note(HAI_SCHEME_DOC, &[Anchor::Family("asset")]),
     //
     // Chats

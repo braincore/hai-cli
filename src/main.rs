@@ -45,6 +45,7 @@ mod io_ws;
 mod line_editor;
 mod loader;
 mod logging;
+mod reader_view;
 mod repl_remote;
 mod session;
 mod term;

@@ -662,6 +662,8 @@ pub struct AssetReadCmd {
     pub show_line_numbers: bool,
     /// If it's an image, whether to load the high-resolution version
     pub image_hq: bool,
+    /// Apply the asset's reader view
+    pub reader_view: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -682,6 +684,8 @@ pub struct AssetCatCmd {
     pub show_line_numbers: bool,
     /// If it's an image, whether to load the high-resolution version
     pub image_hq: bool,
+    /// Apply the asset's reader view
+    pub reader_view: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1673,6 +1677,7 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
         "asset-read" => Cmd::AssetRead(AssetReadCmd {
             show_line_numbers: r.opts.bool("n"),
             image_hq: r.opts.bool("hq"),
+            reader_view: r.opts.bool("reader"),
             asset_names: r.take_rest(0),
         }),
         "asset-write" => Cmd::AssetWrite(AssetWriteCmd {
@@ -1683,6 +1688,7 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
         "asset-cat" => Cmd::AssetCat(AssetCatCmd {
             show_line_numbers: r.opts.bool("n"),
             image_hq: r.opts.bool("hq"),
+            reader_view: r.opts.bool("reader"),
             asset_names: r.take_rest(0),
         }),
         "asset-patch" => {

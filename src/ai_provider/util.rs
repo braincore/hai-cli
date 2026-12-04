@@ -28,10 +28,10 @@ pub fn run_jaq(query: &str, input: &Value) -> Result<Value, String> {
     let f = ctx.compile(f.unwrap());
     let inputs = RcIter::new(core::iter::empty());
     let mut out = f.run((Ctx::new([], &inputs), Val::from(input.clone())));
-    if let Some(Ok(val)) = out.next() {
-        Ok(val.into())
-    } else {
-        Ok(Value::Null)
+    match out.next() {
+        Some(Ok(val)) => Ok(val.into()),
+        Some(Err(e)) => Err(e.to_string()),
+        None => Ok(Value::Null),
     }
 }
 

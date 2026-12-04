@@ -3027,12 +3027,21 @@ pub async fn process_cmd(
             asset_names,
             show_line_numbers,
             image_hq,
+            reader_view,
         })
         | cmd::Cmd::AssetCat(cmd::AssetCatCmd {
             asset_names,
             show_line_numbers,
             image_hq,
+            reader_view,
         }) => {
+            // Shared across all assets in this batch so a format_doc is only
+            // resolved once.
+            let mut format_doc_cache = crate::reader_view::FormatDocCache::new();
+            let access_perms = session
+                .access
+                .as_ref()
+                .map(|v| v.iter().collect::<Vec<_>>());
             let asset_names = futures::future::join_all(
                 asset_names
                     .iter()
@@ -3080,6 +3089,12 @@ pub async fn process_cmd(
                         errorln!(io, "{}", err_msg);
                     }
                     for (asset_name, fetch_res) in &asset_map {
+                        let asset_md_json: Option<serde_json::Value> = match fetch_res {
+                            Ok(asset_reader::AssetFetchResult {
+                                metadata: Some(md), ..
+                            }) if reader_view => serde_json::from_slice(md).ok(),
+                            _ => None,
+                        };
                         let (decrypted_asset_contents, asset_entry) = match fetch_res {
                             Ok(asset_reader::AssetFetchResult {
                                 data: asset_contents,
@@ -3138,13 +3153,79 @@ pub async fn process_cmd(
 
                         match String::from_utf8(decrypted_asset_contents.clone()) {
                             Ok(asset_contents_string) => {
+                                let (view_notice, asset_contents_string) = if reader_view {
+                                    // Try to use the reader view
+                                    use crate::reader_view::{self, ReaderViewResolution};
+                                    match reader_view::resolve(
+                                        asset_md_json.as_ref(),
+                                        &mut format_doc_cache,
+                                        asset_blob_cache.clone(),
+                                        api_client,
+                                        access_perms.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        ReaderViewResolution::None => (None, asset_contents_string),
+                                        ReaderViewResolution::Invalid(e, src) => {
+                                            tracing::info!(
+                                                "{}: invalid reader_view ({}): {}; loaded raw",
+                                                asset_name,
+                                                src,
+                                                e
+                                            );
+                                            (None, asset_contents_string)
+                                        }
+                                        ReaderViewResolution::Steps(steps, src) => {
+                                            match reader_view::apply(
+                                                &steps,
+                                                asset_contents_string.clone(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(view) => (
+                                                    Some(reader_view::mk_notice(
+                                                        &steps,
+                                                        &src,
+                                                        asset_contents_string.len(),
+                                                        view.len(),
+                                                    )),
+                                                    view,
+                                                ),
+                                                Err(e) => {
+                                                    tracing::info!(
+                                                        "{}: reader_view failed ({}): {}; loaded raw",
+                                                        asset_name,
+                                                        src,
+                                                        e
+                                                    );
+                                                    (None, asset_contents_string)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    (None, asset_contents_string)
+                                };
                                 let asset_contents_with_delimeters = add_content_delimiters(
-                                    "ASSET",
+                                    if view_notice.is_some() {
+                                        "ASSET-READER-VIEW"
+                                    } else {
+                                        "ASSET"
+                                    },
                                     &asset_contents_string,
                                     &asset_name,
                                     Some(&format!("rev_id={}", asset_entry.asset.rev_id)),
                                     show_line_numbers,
                                 );
+                                let asset_contents_with_delimeters = match view_notice {
+                                    Some(view_notice) => {
+                                        format!(
+                                            "{}\n{}",
+                                            view_notice, asset_contents_with_delimeters
+                                        )
+                                    }
+                                    None => asset_contents_with_delimeters,
+                                };
                                 let token_count = bpe_tokenizer
                                     .encode_with_special_tokens(&asset_contents_with_delimeters)
                                     .len() as u32;
