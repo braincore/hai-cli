@@ -368,6 +368,12 @@ pub async fn save_chat_as_asset(
             }
         ])),
     )];
+    metadata_keys.push((
+        "format_doc",
+        Some(serde_json::Value::String(
+            "/hai/app/hc/format/chatlog.md".to_string(),
+        )),
+    ));
 
     if needs_title && let Some(chat_title) = chat_title.as_ref() {
         metadata_keys.push(("title", Some(serde_json::Value::String(chat_title.clone()))));
