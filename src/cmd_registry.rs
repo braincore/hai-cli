@@ -860,7 +860,8 @@ any command that takes an asset name by prefixing it with `:`, e.g.
 pub const ASSET_READER_VIEW_DOC: &str = "\
 The reader view, when available, extracts essential knowledge from an asset
 while reducing token count. The filter is defined in the `reader_view` metadata
-key of the asset or the asset indicated by `format_doc`.";
+key of the asset or the `format_reader_view` metadata key of the asset
+indicated by `format_doc`.";
 
 pub const HAI_SCHEME_DOC: &str = "\
 If the io-backend is a websocket, you can make asset references

@@ -9,10 +9,10 @@
 //! The initial use case is offering a reader-view for JSON assets, namely the
 //! JSON that describes chat logs.
 //!
-//! A reader view is declared with the `reader_view` metadata key, either:
+//! A reader view is declared in one of two ways:
 //!
-//! 1. Directly on the asset.
-//! 2. On the asset's `format_doc`.
+//! 1. `reader_view` metadata key directly on the asset.
+//! 2. `format_reader_view` key on the asset's `format_doc` asset's metadata.
 //!
 //! Reader view transformations are done via a sequence of steps. A step is a
 //! an `engine` and an expression that the engine applies. Currently, the only
@@ -28,7 +28,8 @@ use crate::asset_cache::AssetBlobCache;
 use crate::asset_reader;
 use crate::feature::access::Perm;
 
-pub const MD_KEY: &str = "reader_view";
+pub const READER_VIEW_MD_KEY: &str = "reader_view";
+pub const FORMAT_DOC_READER_VIEW_MD_KEY: &str = "format_reader_view";
 pub const FORMAT_DOC_KEY: &str = "format_doc";
 
 /// Upper bound on how long a filter pipeline may run.
@@ -70,36 +71,39 @@ impl std::fmt::Display for Step {
     }
 }
 
-/// Parse the value of a `reader_view` key. `null` is treated as missing.
-pub fn parse_spec(v: &Value) -> Result<Option<Vec<Step>>, String> {
+/// Parse the value of the reader view key. `null` is treated as missing.
+pub fn parse_spec(v: &Value, md_key: &str) -> Result<Option<Vec<Step>>, String> {
     match v {
         Value::Null => Ok(None),
-        Value::Object(_) => Ok(Some(vec![parse_step(v)?])),
+        Value::Object(_) => Ok(Some(vec![parse_step(v, md_key)?])),
         Value::Array(arr) => {
             if arr.is_empty() {
-                return Err(format!("`{}` array must not be empty", MD_KEY));
+                return Err(format!("`{}` array must not be empty", md_key));
             }
-            let steps = arr.iter().map(parse_step).collect::<Result<Vec<_>, _>>()?;
+            let steps = arr
+                .iter()
+                .map(|v| parse_step(v, md_key))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(Some(steps))
         }
         _ => Err(format!(
             "`{}` must be an object or an array of objects",
-            MD_KEY
+            md_key
         )),
     }
 }
 
-fn parse_step(v: &Value) -> Result<Step, String> {
+fn parse_step(v: &Value, md_key: &str) -> Result<Step, String> {
     let engine = v
         .get("engine")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("`{}` step missing string `engine`", MD_KEY))?;
+        .ok_or_else(|| format!("`{}` step missing string `engine`", md_key))?;
     let expr = v
         .get("expr")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("`{}` step missing string `expr`", MD_KEY))?;
+        .ok_or_else(|| format!("`{}` step missing string `expr`", md_key))?;
     let engine = Engine::parse(engine)
-        .ok_or_else(|| format!("`{}`: unsupported engine `{}`", MD_KEY, engine))?;
+        .ok_or_else(|| format!("`{}`: unsupported engine `{}`", md_key, engine))?;
     Ok(Step {
         engine,
         expr: expr.to_string(),
@@ -138,7 +142,7 @@ pub type FormatDocCache = HashMap<String, Result<Option<Vec<Step>>, String>>;
 
 /// Resolves the reader view for an asset given its parsed metadata.
 ///
-/// Precedence: asset's `reader_view` > format_doc's `reader_view` > none.
+/// Precedence: asset's `reader_view` > format_doc's `format_reader_view`
 pub async fn resolve(
     asset_md: Option<&Value>,
     format_doc_cache: &mut FormatDocCache,
@@ -150,8 +154,8 @@ pub async fn resolve(
         return ReaderViewResolution::None;
     };
     // Check asset's metadata
-    if let Some(v) = md.get(MD_KEY) {
-        match parse_spec(v) {
+    if let Some(v) = md.get(READER_VIEW_MD_KEY) {
+        match parse_spec(v, READER_VIEW_MD_KEY) {
             Ok(None) => {}
             Ok(Some(steps)) => return ReaderViewResolution::Steps(steps, Source::Asset),
             Err(e) => return ReaderViewResolution::Invalid(e, Source::Asset),
@@ -196,8 +200,8 @@ async fn fetch_format_doc_spec(
         Ok((Some(md_bytes), _)) => {
             let md: Value = serde_json::from_slice(&md_bytes)
                 .map_err(|e| format!("format_doc metadata is not valid JSON: {}", e))?;
-            match md.get(MD_KEY) {
-                Some(v) => parse_spec(v),
+            match md.get(FORMAT_DOC_READER_VIEW_MD_KEY) {
+                Some(v) => parse_spec(v, FORMAT_DOC_READER_VIEW_MD_KEY),
                 None => Ok(None),
             }
         }
