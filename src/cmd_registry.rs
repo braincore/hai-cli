@@ -870,6 +870,7 @@ in markdown into links with the following link format using a custom protocol:
 For example:
 - hai:/<username>/a/b/c (public asset)
 - hai:a/b/c (private asset)
+- hai::<entry_id> (asset by ID)
 - hai:a/b@/hai/app/ab (open a/b with app /hai/app/ab)";
 
 pub const OPTION_SYNTAX: &str = "\
