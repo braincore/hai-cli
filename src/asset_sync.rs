@@ -117,6 +117,15 @@ pub struct HaiSyncState {
     /// NOTE: `.metadata` files are not tracked.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
+    /// Map from asset key to local file path (both relative to the sync
+    /// root) for files whose local name differs from their asset name. E.g.
+    /// a local name that's not a valid asset name (`My Notes.md` ->
+    /// `My_Notes.md`), or a remote name that collides locally on a
+    /// case-insensitive filesystem (`Foo.md` vs `foo.md`).
+    ///
+    /// Keys without an entry map to the identical local path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
 }
 
 /// Parses a `files` value: `<entry_id>@<rev_id>` -> (entry_id, rev_id).
@@ -176,6 +185,100 @@ impl HaiSyncState {
             .and_then(|v| parse_file_ref(v))
     }
 
+    /// Local path (relative to sync root) for an asset key.
+    fn local_key<'a>(&'a self, asset_key: &'a str) -> &'a str {
+        self.aliases
+            .get(asset_key)
+            .map(|s| s.as_str())
+            .unwrap_or(asset_key)
+    }
+
+    /// Records that `asset_key` lives at `local_key` locally.
+    fn set_alias(&mut self, asset_key: &str, local_key: &str) {
+        if asset_key == local_key {
+            self.aliases.remove(asset_key);
+        } else {
+            self.aliases
+                .insert(asset_key.to_string(), local_key.to_string());
+        }
+    }
+
+    /// Drops all records of `asset_key`.
+    fn forget(&mut self, asset_key: &str) {
+        self.files.remove(asset_key);
+        self.aliases.remove(asset_key);
+    }
+
+    /// Asset key of the tracked file at `local_key`, if any.
+    fn asset_key_for_local(&self, local_key: &str) -> Option<String> {
+        let local_nfc = nfc(local_key);
+        if let Some((asset_key, _)) = self.aliases.iter().find(|(_, l)| nfc(l) == local_nfc) {
+            return Some(asset_key.clone());
+        }
+        if self.files.contains_key(local_key) && !self.aliases.contains_key(local_key) {
+            return Some(local_key.to_string());
+        }
+        None
+    }
+
+    /// Decides the local path for each entry about to be synced down and
+    /// records new aliases. Returns overrides (asset name -> local path
+    /// relative to sync root) for entries whose local path differs from
+    /// their asset key.
+    ///
+    /// New entries normally use their asset key as-is, but are aliased to a
+    /// suffixed name (`foo-2.md`) if that would land on a different file
+    /// due to a case-insensitive filesystem.
+    fn plan_local_keys(
+        &mut self,
+        sync_root: &Path,
+        // (asset name, is delete)
+        entries: &[(String, bool)],
+        case_insensitive: bool,
+    ) -> std::collections::HashMap<String, String> {
+        let fold = |s: &str| fold_local_key(s, case_insensitive);
+        // folded local key -> asset key
+        let mut claimed: std::collections::HashMap<String, String> = self
+            .files
+            .keys()
+            .map(|k| (fold(self.local_key(k)), k.clone()))
+            .collect();
+        let mut overrides = std::collections::HashMap::new();
+        for (name, is_delete) in entries {
+            let Some(key) = self.file_key(name).map(|k| k.to_string()) else {
+                continue;
+            };
+            if let Some(local) = self.aliases.get(&key) {
+                overrides.insert(name.clone(), local.clone());
+                continue;
+            }
+            if *is_delete || self.files.contains_key(&key) {
+                continue;
+            }
+            let mut local = key.clone();
+            let mut n = 2;
+            loop {
+                let taken_by_other = claimed
+                    .get(&fold(&local))
+                    .is_some_and(|owner| owner != &key);
+                let case_variant_on_disk =
+                    case_insensitive && exists_under_different_name(&sync_root.join(&local));
+                if !taken_by_other && !case_variant_on_disk {
+                    break;
+                }
+                local = suffixed_name(&key, n);
+                n += 1;
+            }
+            claimed.insert(fold(&local), key.clone());
+            if local != key {
+                tracing::debug!(asset_key=%key, local_key=%local, "sync: aliasing local name");
+                self.set_alias(&key, &local);
+                overrides.insert(name.clone(), local);
+            }
+        }
+        overrides
+    }
+
     /// Updates the `files` record for `asset_name` from what's on disk:
     /// - local file exists with xattrs for this asset -> record entry_id@rev_id
     /// - local file is gone -> drop the record
@@ -185,9 +288,10 @@ impl HaiSyncState {
             return;
         };
         let key = key.to_string();
-        let path = sync_root.join(&key);
+        let local = self.local_key(&key).to_string();
+        let path = sync_root.join(&local);
         if !path.exists() {
-            self.files.remove(&key);
+            self.forget(&key);
             return;
         }
         let path_str = path.to_string_lossy();
@@ -197,8 +301,150 @@ impl HaiSyncState {
             && let Some(rev_id) = get("rev_id")
         {
             self.files.insert(key, format_file_ref(&entry_id, &rev_id));
+            // Lets sync-up tell a renamed file from one whose local name
+            // simply differs from its asset name.
+            if get("local_path").as_deref() != Some(local.as_str()) {
+                let _ = xattr_set(&path_str, "local_path", &local);
+            }
         }
     }
+}
+
+//
+// Local name <-> asset name mapping
+//
+
+fn nfc(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect()
+}
+
+/// Characters not allowed in asset names (see `asset_helper`).
+fn is_asset_name_banned_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '[' | ']'
+                | '@'
+                | '+'
+                | '!'
+                | '#'
+                | '$'
+                | '%'
+                | '^'
+                | '&'
+                | '*'
+                | '<'
+                | '>'
+                | ','
+                | '?'
+                | '\\'
+                | '|'
+                | '}'
+                | '{'
+                | '~'
+                | ':'
+                | ';'
+                | '\''
+                | '"'
+                | '='
+                | '`'
+        )
+}
+
+/// Converts a local relative path into a valid asset key. Lossy: banned
+/// characters become `_`. Valid names pass through unchanged (modulo NFC).
+fn encode_local_key(local_key: &str) -> String {
+    nfc(local_key)
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            seg.chars()
+                .map(|c| if is_asset_name_banned_char(c) { '_' } else { c })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `dir/name.ext` -> `dir/name-<n>.ext`
+fn suffixed_name(key: &str, n: usize) -> String {
+    let (dir, base) = split_asset_name_at_basename(key);
+    match base.rfind('.') {
+        Some(dot) if dot > 0 => format!("{}{}-{}{}", dir, &base[..dot], n, &base[dot..]),
+        _ => format!("{}{}-{}", dir, base, n),
+    }
+}
+
+/// Comparison key for local paths: NFC, and lowercased on case-insensitive
+/// filesystems.
+fn fold_local_key(s: &str, case_insensitive: bool) -> String {
+    let s = nfc(s);
+    if case_insensitive {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Whether two local paths refer to the same synced file location.
+///
+/// On case-insensitive filesystems, directories that differ only by case are
+/// treated as the same (remote `Docs/a` and `docs/b` share one local
+/// folder), but the basename must match exactly so case-only renames are
+/// still detected as moves.
+fn same_local_key(a: &str, b: &str, case_insensitive: bool) -> bool {
+    let (a, b) = (nfc(a), nfc(b));
+    if a == b {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    let (a_dir, a_base) = split_asset_name_at_basename(&a);
+    let (b_dir, b_base) = split_asset_name_at_basename(&b);
+    a_base == b_base && a_dir.to_lowercase() == b_dir.to_lowercase()
+}
+
+/// True if `path` resolves to an existing file whose on-disk name differs
+/// (e.g. by case) from the requested name.
+fn exists_under_different_name(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        return false;
+    };
+    match std::fs::read_dir(parent) {
+        Ok(rd) => !rd.filter_map(Result::ok).any(|e| e.file_name() == name),
+        Err(_) => false,
+    }
+}
+
+/// Probes (and caches) whether the filesystem at `dir` is case-insensitive.
+fn is_case_insensitive_dir(dir: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().ok().and_then(|c| c.get(dir).copied()) {
+        return v;
+    }
+    // Dotfiles are ignored by sync and the bisync watcher
+    let name = format!(".haisync-case-probe-{}", std::process::id());
+    let probe = dir.join(&name);
+    let ci = if std::fs::write(&probe, b"").is_ok() {
+        let ci = dir.join(name.to_uppercase()).exists();
+        let _ = std::fs::remove_file(&probe);
+        ci
+    } else {
+        cfg!(any(target_os = "macos", windows))
+    };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(dir.to_path_buf(), ci);
+    }
+    ci
 }
 
 /// Scans the immediate children and all descendants of `dir` for any
@@ -474,6 +720,7 @@ pub async fn sync_down_with_report(
                         remote_prefix: prefix.to_string(),
                         cursor: None,
                         files: Default::default(),
+                        aliases: Default::default(),
                     };
                     HaiSyncResolution {
                         sync_root: target_dir.to_path_buf(),
@@ -499,6 +746,7 @@ pub async fn sync_down_with_report(
                 remote_prefix: prefix.to_string(),
                 cursor: None,
                 files: Default::default(),
+                aliases: Default::default(),
             };
             HaiSyncResolution {
                 sync_root: target_dir.to_path_buf(),
@@ -608,6 +856,7 @@ pub async fn sync_down_with_report(
                     remote_prefix: effective_prefix.clone(),
                     cursor: None,
                     files: Default::default(),
+                    aliases: Default::default(),
                 };
                 if let Err(write_err) = fresh_state.write_to_dir(&sync_root) {
                     warnln!(io, "failed to write .haisync: {}", write_err);
@@ -674,6 +923,17 @@ pub async fn sync_down_with_report(
         outln!(io, "Syncing {} entries...", entries.len());
     }
 
+    // Decide local paths (aliases for case collisions on case-insensitive
+    // filesystems, and previously-aliased files).
+    let local_overrides = {
+        let ff: Vec<(String, bool)> = fast_forward_entries(entries.clone())
+            .into_iter()
+            .map(|e| (e.name, matches!(e.op, AssetEntryOp::Delete)))
+            .collect();
+        let case_insensitive = is_case_insensitive_dir(&sync_root);
+        haisync_state.plan_local_keys(&sync_root, &ff, case_insensitive)
+    };
+
     let (_, failed, results) = sync_down_entries_inner(
         io,
         asset_blob_cache,
@@ -682,6 +942,7 @@ pub async fn sync_down_with_report(
         recipient,
         AssetSyncSource::AssetEntry(entries.clone()),
         Some((&folder_prefix, &effective_target_path)),
+        Some(&local_overrides),
         max_concurrent_downloads,
         debug,
     )
@@ -696,7 +957,7 @@ pub async fn sync_down_with_report(
             // changes, it's no longer a synced file.
             if let Some(key) = haisync_state.file_key(&entry.name) {
                 let key = key.to_string();
-                haisync_state.files.remove(&key);
+                haisync_state.forget(&key);
             }
         } else {
             haisync_state.reconcile_file(&sync_root, &entry.name);
@@ -1169,6 +1430,7 @@ pub async fn sync_down_entries(
         recipient,
         sync_source,
         persist,
+        None,
         max_concurrent_downloads,
         debug,
     )
@@ -1186,6 +1448,9 @@ async fn sync_down_entries_inner(
     recipient: Option<KeyRecipient>,
     sync_source: AssetSyncSource,
     persist: Option<(&str, &str)>, // (folder_prefix, target_path)
+    // Asset name -> local path relative to `target_path` for entries whose
+    // local name differs from their asset name (see `HaiSyncState::aliases`)
+    local_overrides: Option<&std::collections::HashMap<String, String>>,
     max_concurrent_downloads: Option<usize>,
     #[allow(unused_variables)] debug: bool,
 ) -> (
@@ -1245,9 +1510,12 @@ async fn sync_down_entries_inner(
 
         let final_path = if let Some((folder_prefix, target_path)) = persist {
             // Trim the folder prefix from the entry name
-            let relative_path = match source.asset_name.strip_prefix(folder_prefix) {
-                Some(path) => path,
-                None => &source.asset_name, // If for some reason it doesn't have the prefix
+            let relative_path = match local_overrides.and_then(|o| o.get(&source.asset_name)) {
+                Some(local) => local.as_str(),
+                None => match source.asset_name.strip_prefix(folder_prefix) {
+                    Some(path) => path,
+                    None => &source.asset_name, // If for some reason it doesn't have the prefix
+                },
             };
             // Construct the full target path for the data asset
             Some(format!("{}/{}", target_path, relative_path))
@@ -2136,6 +2404,7 @@ pub async fn sync_up(
                             remote_prefix: prefix.to_string(),
                             cursor: None,
                             files: Default::default(),
+                            aliases: Default::default(),
                         },
                         true,
                     ));
@@ -2184,8 +2453,11 @@ pub async fn sync_up(
         effective_prefix
     };
 
-    // Collect all files to potentially sync
-    let mut file_pairs: Vec<(String, String, bool)> = Vec::new(); // (file_path, asset_name, is_metadata)
+    // Collect all local files: (file_path, local_key, is_metadata)
+    //
+    // `local_key` is the path relative to the remote prefix (same namespace as
+    // `.haisync` keys). It's mapped to an asset name below.
+    let mut local_files: Vec<(String, String, bool)> = Vec::new();
 
     let walker = WalkBuilder::new(source_path)
         .follow_links(true)
@@ -2199,6 +2471,17 @@ pub async fn sync_up(
         .filter_entry(|e| !is_ignored_sync_name(&e.file_name().to_string_lossy()))
         .build();
 
+    let local_key_of = |path: &Path| -> Option<String> {
+        let rel = path
+            .strip_prefix(&strip_base)
+            .ok()?
+            .to_string_lossy()
+            .to_string();
+        #[cfg(windows)]
+        let rel = rel.replace('\\', "/");
+        Some(format!("{}{}", dir_prefix, rel))
+    };
+
     for entry in walker.filter_map(|e| e.ok()) {
         let path = entry.path();
 
@@ -2208,60 +2491,175 @@ pub async fn sync_up(
         }
 
         let file_path = path.to_string_lossy().to_string();
-
-        // Get relative path from source_path
-        let relative_path = match path.strip_prefix(&strip_base) {
-            Ok(rel) => rel.to_string_lossy().to_string(),
-            Err(_) => continue,
+        let Some(local_key) = local_key_of(path) else {
+            continue;
         };
-
-        // Determine if this is a metadata file
-        let is_metadata = relative_path.ends_with(METADATA_EXTENSION);
-
-        // Construct asset name (with dir_prefix for rsync-like behavior)
-        let asset_name = if is_metadata {
-            let base_name = relative_path.strip_suffix(METADATA_EXTENSION).unwrap();
-            format!("{}{}{}", target_prefix, dir_prefix, base_name)
-        } else {
-            format!("{}{}{}", target_prefix, dir_prefix, relative_path)
-        };
-
-        file_pairs.push((file_path, asset_name, is_metadata));
+        let is_metadata = local_key.ends_with(METADATA_EXTENSION);
+        local_files.push((file_path, local_key, is_metadata));
     }
 
     if options.debug {
-        tracing::debug!(count=%file_pairs.len(), "sync_up: found files to process");
+        tracing::debug!(count=%local_files.len(), "sync_up: found files to process");
     }
 
     let dry_run = options.dry_run;
 
+    //
+    // Map local files to asset names.
+    //
+    // A file that was synced before keeps its asset name (from xattrs, or
+    // `.haisync` aliases if xattrs were lost) even if its local name isn't a
+    // valid asset name. It's only a move if its local path changed. New and
+    // moved files get an asset name derived from their local name, with a
+    // suffix if that name is already taken.
+    //
+    let case_insensitive = is_case_insensitive_dir(&strip_base);
+    let key_of = |asset_name: &str| -> Option<String> {
+        asset_name
+            .strip_prefix(target_prefix.as_str())
+            .filter(|k| !k.is_empty())
+            .map(|k| k.to_string())
+    };
+    let get_str = |path: &str, k: &str| xattr_get(path, k).and_then(|b| String::from_utf8(b).ok());
+
+    let mut plans: Vec<SyncUpPlan> = Vec::new();
+    // Asset keys in use: tracked files and names assigned this run
+    let mut claimed: HashSet<String> = haisync
+        .as_ref()
+        .map(|(_, s, _)| s.files.keys().cloned().collect())
+        .unwrap_or_default();
+    // (file_path, local_key, previous asset name)
+    let mut needs_name: Vec<(String, String, Option<String>)> = Vec::new();
+
+    for (file_path, local_key, _) in local_files.iter().filter(|f| !f.2) {
+        let state = haisync.as_ref().map(|(_, s, _)| s);
+        match get_str(file_path, "asset_name") {
+            Some(prev) => {
+                let unmoved = match get_str(file_path, "local_path") {
+                    Some(prev_local) => same_local_key(&prev_local, local_key, case_insensitive),
+                    // Synced before `local_path` was recorded
+                    None => key_of(&prev).is_some_and(|k| {
+                        k == encode_local_key(local_key)
+                            || state.is_some_and(|s| {
+                                s.aliases
+                                    .get(&k)
+                                    .is_some_and(|l| same_local_key(l, local_key, case_insensitive))
+                            })
+                    }),
+                };
+                if unmoved {
+                    if let Some(k) = key_of(&prev) {
+                        claimed.insert(k);
+                    }
+                    plans.push(SyncUpPlan::new(file_path, local_key, prev, false, None));
+                } else {
+                    needs_name.push((file_path.clone(), local_key.clone(), Some(prev)));
+                }
+            }
+            None => match state.and_then(|s| s.asset_key_for_local(local_key)) {
+                // Tracked file whose xattrs were lost
+                Some(k) => {
+                    claimed.insert(k.clone());
+                    let name = format!("{}{}", target_prefix, k);
+                    plans.push(SyncUpPlan::new(file_path, local_key, name, false, None));
+                }
+                None => needs_name.push((file_path.clone(), local_key.clone(), None)),
+            },
+        }
+    }
+
+    // Files whose local name is already a valid asset name get first dibs on
+    // it, so `a_b.md` keeps its name and `a b.md` becomes `a_b-2.md`.
+    needs_name.sort_by_cached_key(|(_, local_key, _)| {
+        (encode_local_key(local_key) != *local_key, local_key.clone())
+    });
+    for (file_path, local_key, prev) in needs_name {
+        let base = encode_local_key(&local_key);
+        let own = prev.as_deref().and_then(key_of);
+        let mut candidate = base.clone();
+        let mut n = 2;
+        while claimed.contains(&candidate) && own.as_ref() != Some(&candidate) {
+            candidate = suffixed_name(&base, n);
+            n += 1;
+        }
+        claimed.insert(candidate.clone());
+        let name = format!("{}{}", target_prefix, candidate);
+        // Renamed locally to a name that maps to the same asset (e.g.
+        // `a_b.md` -> `a b.md`): not a move.
+        let move_from = prev.filter(|p| p != &name);
+        let is_new_name = move_from.is_some() || own.is_none();
+        plans.push(SyncUpPlan::new(
+            &file_path,
+            &local_key,
+            name,
+            is_new_name,
+            move_from,
+        ));
+    }
+
+    // Metadata files follow their data file
+    let data_asset_by_local: std::collections::HashMap<String, String> = plans
+        .iter()
+        .map(|p| (p.local_key.clone(), p.asset_name.clone()))
+        .collect();
+    for (file_path, local_key, _) in local_files.iter().filter(|f| f.2) {
+        let base = local_key
+            .strip_suffix(METADATA_EXTENSION)
+            .unwrap_or(local_key);
+        let name = data_asset_by_local
+            .get(base)
+            .cloned()
+            .or_else(|| {
+                haisync
+                    .as_ref()
+                    .and_then(|(_, s, _)| s.asset_key_for_local(base))
+                    .map(|k| format!("{}{}", target_prefix, k))
+            })
+            .unwrap_or_else(|| format!("{}{}", target_prefix, encode_local_key(base)));
+        let mut plan = SyncUpPlan::new(file_path, local_key, name, false, None);
+        plan.is_metadata = true;
+        plans.push(plan);
+    }
+
+    // Record the local name of files that keep their asset name (aliases for
+    // renamed-but-same-asset files; refreshes `local_path` for legacy files).
+    if let Some((_, state, _)) = haisync.as_mut() {
+        for p in plans.iter().filter(|p| !p.is_metadata) {
+            if let Some(k) = key_of(&p.asset_name) {
+                state.set_alias(&k, &p.local_key);
+            }
+        }
+    }
+    if !dry_run {
+        for p in plans.iter().filter(|p| !p.is_metadata && !p.is_new_name) {
+            if get_str(&p.file_path, "local_path").as_deref() != Some(p.local_key.as_str()) {
+                let _ = xattr_set(&p.file_path, "local_path", &p.local_key);
+            }
+        }
+    }
+
     // Asset names that local files were moved away from. Used to keep moves
     // from being mistaken for deletes, and to update .haisync afterwards.
-    let moved_from: HashSet<String> = if haisync.is_some() {
-        file_pairs
-            .iter()
-            .filter(|(_, _, is_metadata)| !is_metadata)
-            .filter_map(|(file_path, asset_name, _)| {
-                xattr_get(file_path, "asset_name")
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .filter(|old| old != asset_name)
-            })
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let moved_from: HashSet<String> = plans.iter().filter_map(|p| p.move_from.clone()).collect();
+    // Planned asset name -> local key, for recording aliases after upload
+    let local_by_asset: std::collections::HashMap<String, String> = plans
+        .iter()
+        .filter(|p| !p.is_metadata)
+        .map(|p| (p.asset_name.clone(), p.local_key.clone()))
+        .collect();
 
     //
     // Find local deletes: check existence of each file recorded in .haisync
     // (that weren't moved).
     //
-    let mut delete_candidates: Vec<(String, String, String, String)> = vec![]; // (key, asset_name, entry_id, synced_rev_id)
+    let mut delete_candidates: Vec<(String, String, String, String, String)> = vec![]; // (key, local_key, asset_name, entry_id, synced_rev_id)
     if options.sync_deletes
         && let Some((sync_root, state, _)) = haisync.as_ref()
     {
         for (key, value) in &state.files {
             let asset_name = state.asset_name_for_key(key);
-            if sync_root.join(key).exists() || moved_from.contains(&asset_name) {
+            let local_key = state.local_key(key).to_string();
+            if sync_root.join(&local_key).exists() || moved_from.contains(&asset_name) {
                 continue;
             }
             let Some((entry_id, rev_id)) = parse_file_ref(value) else {
@@ -2273,7 +2671,7 @@ pub async fn sync_up(
                 );
                 continue;
             };
-            delete_candidates.push((key.clone(), asset_name, entry_id, rev_id));
+            delete_candidates.push((key.clone(), local_key, asset_name, entry_id, rev_id));
         }
         if !dry_run
             && !options.force_deletes
@@ -2296,7 +2694,14 @@ pub async fn sync_up(
     // Results for files skipped without a task
     let mut skipped_results: Vec<SyncUpResult> = Vec::new();
 
-    for (file_path, asset_name, is_metadata) in file_pairs {
+    for plan in plans {
+        let SyncUpPlan {
+            file_path,
+            asset_name,
+            is_metadata,
+            move_from,
+            ..
+        } = plan;
         // Rejected earlier: don't retry (also skips its `.metadata` file)
         if let Some(rejected) = rejected_names.as_ref()
             && rejected
@@ -2329,18 +2734,8 @@ pub async fn sync_up(
             .as_ref()
             .and_then(|(_, state, _)| state.file_ref(&asset_name));
 
-        // Check if the file was previously synced under a different asset name (i.e., moved locally)
-        let previous_asset_name =
-            xattr_get(&file_path, "asset_name").and_then(|bytes| String::from_utf8(bytes).ok());
-
-        let is_move = match &previous_asset_name {
-            Some(old_name) => old_name != &asset_name,
-            None => false,
-        };
-
-        if is_move && !is_metadata {
-            let old_asset_name = previous_asset_name.unwrap();
-
+        // Previously synced under a different asset name (i.e., moved locally)
+        if let Some(old_asset_name) = move_from.filter(|_| !is_metadata) {
             tracing::debug!(
                 old_asset_name=%old_asset_name,
                 new_asset_name=%asset_name,
@@ -2431,6 +2826,21 @@ pub async fn sync_up(
     }
     results.extend(skipped_results);
 
+    // Record the local name the file was synced under so later runs can tell
+    // a local rename (move) from a local name that differs from its asset
+    // name.
+    if !dry_run {
+        for r in results.iter().filter(|r| r.success) {
+            if matches!(
+                r.action,
+                SyncUpAction::Created | SyncUpAction::Updated | SyncUpAction::Moved
+            ) && let Some(local_key) = local_by_asset.get(&r.asset_name)
+            {
+                let _ = xattr_set(&r.file_path, "local_path", local_key);
+            }
+        }
+    }
+
     //
     // Deletes (after uploads; candidates already exclude moves)
     //
@@ -2438,11 +2848,11 @@ pub async fn sync_up(
         && let Some((sync_root, ..)) = haisync.as_ref()
     {
         let sync_root = sync_root.clone();
-        for (key, asset_name, entry_id, synced_rev_id) in delete_candidates {
+        for (key, local_key, asset_name, entry_id, synced_rev_id) in delete_candidates {
             let res = sync_up_delete(
                 api_client,
                 &sync_root,
-                &key,
+                &local_key,
                 &asset_name,
                 &entry_id,
                 &synced_rev_id,
@@ -2453,7 +2863,7 @@ pub async fn sync_up(
                 && !res.dry_run
                 && let Some((_, state, _)) = haisync.as_mut()
             {
-                state.files.remove(&key);
+                state.forget(&key);
             }
             results.push(res);
         }
@@ -2478,6 +2888,9 @@ pub async fn sync_up(
         for old_name in &moved_from {
             state.reconcile_file(&sync_root, old_name);
         }
+        // Drop aliases for files that never synced (e.g. failed uploads)
+        let files = &state.files;
+        state.aliases.retain(|k, _| files.contains_key(k));
         match state.write_to_dir(&sync_root) {
             Ok(()) if is_new => outln!(
                 io,
@@ -2491,6 +2904,39 @@ pub async fn sync_up(
     }
 
     Ok(results)
+}
+
+/// How sync-up will handle one local file.
+struct SyncUpPlan {
+    file_path: String,
+    /// Path relative to the remote prefix's local folder.
+    local_key: String,
+    /// Asset name to sync to.
+    asset_name: String,
+    is_metadata: bool,
+    /// Asset name was newly derived from the local name (new or moved file).
+    is_new_name: bool,
+    /// Previous asset name if the file was moved locally.
+    move_from: Option<String>,
+}
+
+impl SyncUpPlan {
+    fn new(
+        file_path: &str,
+        local_key: &str,
+        asset_name: String,
+        is_new_name: bool,
+        move_from: Option<String>,
+    ) -> Self {
+        Self {
+            file_path: file_path.to_string(),
+            local_key: local_key.to_string(),
+            asset_name,
+            is_metadata: false,
+            is_new_name,
+            move_from,
+        }
+    }
 }
 
 /// Deletes a remote asset whose local file was deleted since last sync.
@@ -3320,7 +3766,9 @@ async fn finish_fork(
         ));
     }
 
-    // Point the renamed file at the fork
+    // Point the renamed file at the fork. Its local name now matches the
+    // fork's asset name, so the old `local_path` no longer applies.
+    let _ = xattr_remove(&fork_path_str, "local_path");
     let _ = xattr_set(&fork_path_str, "asset_name", &fork_name);
     let _ = xattr_set(&fork_path_str, "entry_id", &fork_entry.entry_id);
     let _ = xattr_set(&fork_path_str, "rev_id", &fork_entry.asset.rev_id);
@@ -3354,6 +3802,15 @@ async fn finish_fork(
         }
     }
     let local_dir_str = local_dir.to_string_lossy().to_string();
+    // Restore the original at the local name it was synced under (may differ
+    // from its asset name, see `HaiSyncState::aliases`).
+    let mut local_overrides = std::collections::HashMap::new();
+    if let Some(local_base) = Path::new(file_path).file_name() {
+        local_overrides.insert(
+            original_name.to_string(),
+            local_base.to_string_lossy().to_string(),
+        );
+    }
     let (_, failed, _) = Box::pin(sync_down_entries_inner(
         io,
         asset_blob_cache,
@@ -3362,6 +3819,7 @@ async fn finish_fork(
         Some(KeyRecipient::User(username.to_string())),
         AssetSyncSource::AssetEntry(entries),
         Some((fork_parent, &local_dir_str)),
+        Some(&local_overrides),
         None,
         false,
     ))
@@ -3785,4 +4243,110 @@ pub async fn sync_up_pairs(
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod local_name_tests {
+    use super::*;
+
+    fn state() -> HaiSyncState {
+        HaiSyncState {
+            remote_prefix: "p".to_string(),
+            cursor: None,
+            files: Default::default(),
+            aliases: Default::default(),
+        }
+    }
+
+    #[test]
+    fn encode_local_key_produces_valid_names() {
+        assert_eq!(encode_local_key("notes/My Notes.md"), "notes/My_Notes.md");
+        assert_eq!(encode_local_key("a:b?c#d.txt"), "a_b_c_d.txt");
+        assert_eq!(encode_local_key("ok/name-1.md"), "ok/name-1.md");
+        for raw in ["My Notes.md", "x\ty", "we'ird [1] (2).md", "a=b;c"] {
+            let enc = encode_local_key(raw);
+            assert!(
+                crate::asset_helper::is_likely_valid_asset_name(&enc, false),
+                "{enc}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_local_key_nfc() {
+        let nfd = "cafe\u{301}.md";
+        assert_eq!(encode_local_key(nfd), "caf\u{e9}.md");
+    }
+
+    #[test]
+    fn suffixed_name_inserts_before_ext() {
+        assert_eq!(suffixed_name("d/a_b.md", 2), "d/a_b-2.md");
+        assert_eq!(suffixed_name("Makefile", 3), "Makefile-3");
+        assert_eq!(suffixed_name(".rc", 2), ".rc-2");
+    }
+
+    #[test]
+    fn same_local_key_rules() {
+        assert!(same_local_key("a/b.md", "a/b.md", false));
+        assert!(same_local_key("cafe\u{301}", "caf\u{e9}", false));
+        assert!(!same_local_key("Docs/b.md", "docs/b.md", false));
+        assert!(same_local_key("Docs/b.md", "docs/b.md", true));
+        // Case-only rename of the file itself is a move
+        assert!(!same_local_key("a/foo.md", "a/Foo.md", true));
+    }
+
+    #[test]
+    fn alias_lookup() {
+        let mut s = state();
+        s.files.insert("My_Notes.md".into(), "e1@r1".into());
+        s.files.insert("plain.md".into(), "e2@r2".into());
+        s.set_alias("My_Notes.md", "My Notes.md");
+        s.set_alias("plain.md", "plain.md");
+        assert!(!s.aliases.contains_key("plain.md"));
+        assert_eq!(s.local_key("My_Notes.md"), "My Notes.md");
+        assert_eq!(
+            s.asset_key_for_local("My Notes.md").as_deref(),
+            Some("My_Notes.md")
+        );
+        assert_eq!(
+            s.asset_key_for_local("plain.md").as_deref(),
+            Some("plain.md")
+        );
+        // The asset key itself isn't a local name when aliased
+        assert_eq!(s.asset_key_for_local("My_Notes.md"), None);
+        s.forget("My_Notes.md");
+        assert!(s.aliases.is_empty());
+    }
+
+    #[test]
+    fn plan_local_keys_case_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state();
+        let entries = vec![
+            ("p/Foo.md".to_string(), false),
+            ("p/foo.md".to_string(), false),
+            ("p/bar.md".to_string(), false),
+        ];
+        let o = s.plan_local_keys(dir.path(), &entries, true);
+        assert_eq!(o.len(), 1);
+        assert_eq!(o.get("p/foo.md").map(String::as_str), Some("foo-2.md"));
+        assert_eq!(s.local_key("foo.md"), "foo-2.md");
+
+        // Case-sensitive: no aliasing
+        let mut s = state();
+        assert!(s.plan_local_keys(dir.path(), &entries, false).is_empty());
+    }
+
+    #[test]
+    fn plan_local_keys_reuses_existing_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state();
+        s.files.insert("My_Notes.md".into(), "e1@r1".into());
+        s.set_alias("My_Notes.md", "My Notes.md");
+        let o = s.plan_local_keys(dir.path(), &[("p/My_Notes.md".into(), false)], false);
+        assert_eq!(
+            o.get("p/My_Notes.md").map(String::as_str),
+            Some("My Notes.md")
+        );
+    }
 }
