@@ -2211,6 +2211,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "two-face",
+ "unicode-normalization",
  "unicode-width 0.2.2",
  "urlencoding",
  "uuid",
