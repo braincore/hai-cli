@@ -2,7 +2,7 @@
 //! folders) and local folders.
 //!
 //! Experimental feature: AI driven to quickly test utility.
-//! 
+//!
 //! For each (prefix, local folder) pair:
 //!
 //! 1. Startup: sync-down (creates/resumes `.haisync`), start file-watcher,
@@ -19,7 +19,10 @@
 //! parent folder without realizing a child is being synced.
 //!
 //! Exclusivity: Each bisync process registers its sync roots in a lock
-//! registry.
+//! registry. Manual `/asset-sync-up` and `/asset-sync-down` commands register
+//! in the same registry for their duration (see [`acquire_manual_sync_lock`]),
+//! so they can't run concurrently with bisync (or each other) on overlapping
+//! folders.
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -832,6 +835,20 @@ const LOCK_REGISTRY_FILENAME: &str = "registry";
 struct LockInfo {
     pid: u32,
     roots: Vec<PathBuf>,
+    /// What holds the lock (`bisync`, `/asset-sync-up`). Defaults to `bisync`.
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+/// Owner name for locks held by `hai bisync`.
+const BISYNC_LOCK_OWNER: &str = "bisync";
+
+/// A local folder to register in the lock registry.
+pub struct LockRoot {
+    /// Canonical folder
+    pub root: PathBuf,
+    /// For UI: the path as the user specified it
+    pub label: String,
 }
 
 pub struct BisyncLock {
@@ -866,9 +883,55 @@ fn lock_registry(dir: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
-/// Registers `pairs`' roots for this process. Errors if any root equals,
-/// contains, or is inside a root held by another live bisync process.
+/// Registers `pairs` roots for this process. Errors if any root equals,
+/// contains, or is inside a root held by another live bisync process or
+/// manual sync command.
 pub fn acquire_lock(pairs: &[BisyncPair]) -> Result<BisyncLock, BisyncError> {
+    let roots: Vec<LockRoot> = pairs
+        .iter()
+        .map(|p| LockRoot {
+            root: p.root.clone(),
+            label: p.label.clone(),
+        })
+        .collect();
+    acquire_lock_roots(&roots, BISYNC_LOCK_OWNER)
+}
+
+/// Locks the local folder(s) a manual sync command will write to.
+///
+/// Caller should hold the returned lock for the duration of the sync.
+///
+/// `local_dir` is the folder being synced (as normalized by the sync op).
+/// If it's inside an existing sync root (an ancestor `.haisync`), that root
+/// is locked too since its `.haisync` will be updated.
+pub fn acquire_manual_sync_lock(
+    owner: &str,
+    local_dir: &Path,
+    label: &str,
+) -> Result<BisyncLock, BisyncError> {
+    let root = canonicalize_lenient(local_dir).map_err(|e| {
+        BisyncError::new(
+            ErrorCode::InvalidPath,
+            format!("failed to resolve '{}': {}", label, e),
+        )
+    })?;
+    let mut roots = vec![LockRoot {
+        root: root.clone(),
+        label: label.to_string(),
+    }];
+    if let Some(existing_dir) = root.ancestors().find(|p| p.is_dir())
+        && let Ok(Some(res)) = asset_sync::resolve_haisync(existing_dir)
+        && res.sync_root != root
+    {
+        roots.push(LockRoot {
+            label: res.sync_root.to_string_lossy().to_string(),
+            root: res.sync_root,
+        });
+    }
+    acquire_lock_roots(&roots, owner)
+}
+
+fn acquire_lock_roots(roots: &[LockRoot], owner: &str) -> Result<BisyncLock, BisyncError> {
     use std::fs::{self, TryLockError};
     let lock_err = |what: &str, p: &Path, e: std::io::Error| {
         BisyncError::new(
@@ -911,13 +974,17 @@ pub fn acquire_lock(pairs: &[BisyncPair]) -> Result<BisyncLock, BisyncError> {
                     tracing::warn!(path=%lock_path.display(), "bisync: live lock without info");
                     continue;
                 };
-                for pair in pairs {
+                let holder = match info.owner.as_deref().unwrap_or(BISYNC_LOCK_OWNER) {
+                    BISYNC_LOCK_OWNER => "another bisync process".to_string(),
+                    other_owner => format!("a running {}", other_owner),
+                };
+                for mine in roots {
                     for other in &info.roots {
-                        let err_reason = if pair.root == *other {
+                        let err_reason = if mine.root == *other {
                             "is already being synced"
-                        } else if pair.root.starts_with(other) {
+                        } else if mine.root.starts_with(other) {
                             "is inside a folder being synced"
-                        } else if other.starts_with(&pair.root) {
+                        } else if other.starts_with(&mine.root) {
                             "contains a folder being synced"
                         } else {
                             continue;
@@ -925,9 +992,10 @@ pub fn acquire_lock(pairs: &[BisyncPair]) -> Result<BisyncLock, BisyncError> {
                         return Err(BisyncError::new(
                             ErrorCode::AlreadySyncing,
                             format!(
-                                "'{}' {} by another bisync process (pid {}: '{}')",
-                                pair.label,
+                                "'{}' {} by {} (pid {}: '{}')",
+                                mine.label,
                                 err_reason,
+                                holder,
                                 info.pid,
                                 other.display()
                             ),
@@ -965,7 +1033,8 @@ pub fn acquire_lock(pairs: &[BisyncPair]) -> Result<BisyncLock, BisyncError> {
     lock.file = Some(file);
     let info = LockInfo {
         pid: std::process::id(),
-        roots: pairs.iter().map(|p| p.root.clone()).collect(),
+        roots: roots.iter().map(|r| r.root.clone()).collect(),
+        owner: Some(owner.to_string()),
     };
     fs::write(&info_path, serde_json::to_vec(&info).unwrap_or_default())
         .map_err(|e| lock_err("write", &info_path, e))?;
@@ -1487,7 +1556,7 @@ pub enum ErrorCode {
     /// The local folder (or its .haisync) disappeared
     RootGone,
     Watcher,
-    /// Conflict with another bisync process
+    /// Conflict with another bisync process or manual sync command
     AlreadySyncing,
     /// Could not read/write the process lock registry
     LockFailed,

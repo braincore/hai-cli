@@ -304,7 +304,7 @@ fn with_trailing_slash(s: &str) -> String {
 /// - `/a/b/hc`  + `.`   -> (`/a/b/hc/`, `./hc`)
 /// - `/a/b/hc/` + `dst` -> (`/a/b/hc/`, `dst`)
 /// - `` (root)  + `dst` -> (``, `dst`)
-fn normalize_sync_down_args(prefix: &str, target_path: &str) -> (String, std::path::PathBuf) {
+pub fn normalize_sync_down_args(prefix: &str, target_path: &str) -> (String, std::path::PathBuf) {
     let target = Path::new(target_path);
     if prefix.is_empty() || prefix.ends_with('/') {
         return (prefix.to_string(), target.to_path_buf());

@@ -4573,6 +4573,23 @@ pub async fn process_cmd(
                     return ProcessCmdResult::loop_next();
                 }
             };
+            // Same local folder sync_down will write to
+            let local_dir = match prefix.as_deref() {
+                Some(p) => asset_sync::normalize_sync_down_args(p, &target_path).1,
+                None => std::path::PathBuf::from(&target_path),
+            };
+            // Blocks concurrent bisync/manual syncs on this folder
+            let _sync_lock = match crate::feature::asset_bisync::acquire_manual_sync_lock(
+                "/asset-sync-down",
+                &local_dir,
+                &local_dir.to_string_lossy(),
+            ) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    errorln!(io, "{}", e);
+                    return ProcessCmdResult::loop_next();
+                }
+            };
             let _ = asset_sync::sync_down(
                 &io,
                 asset_blob_cache.clone(),
@@ -4632,6 +4649,19 @@ pub async fn process_cmd(
             {
                 return ProcessCmdResult::loop_next();
             }
+            // Blocks concurrent bisync/manual syncs on this folder. Taken
+            // even for dry runs so the preview isn't of a folder in flux.
+            let _sync_lock = match crate::feature::asset_bisync::acquire_manual_sync_lock(
+                "/asset-sync-up",
+                std::path::Path::new(&source_path),
+                &source_path,
+            ) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    errorln!(io, "{}", e);
+                    return ProcessCmdResult::loop_next();
+                }
+            };
             match asset_sync::sync_up(
                 &io,
                 asset_blob_cache.clone(),
