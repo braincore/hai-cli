@@ -69,6 +69,7 @@ pub async fn send_to_openai(
     #[allow(unused_variables)] debug: bool,
     reasoning_effort: &Option<OpenAiReasoningEffort>,
     verbosity: &Option<OpenAiVerbosity>,
+    visible_reasoning: bool,
     deepseek_flatten_nonuser_content: bool, // DeepSeek specific
 ) -> Result<AiProviderResponse, Box<dyn Error>> {
     let messages: Vec<_> = history.iter().map(|msg| json!(msg)).collect();
@@ -353,10 +354,12 @@ pub async fn send_to_openai(
                                     // between the two that way isn't doable.
                                     outln!(out);
                                 } else if !reasoning_accumulator.printed_text.is_empty() {
-                                    outln!(out);
-                                    outln!(out);
-                                    outln!(out, "🧠 end");
-                                    outln!(out);
+                                    if visible_reasoning {
+                                        outln!(out);
+                                        outln!(out);
+                                        outln!(out, "🧠 end");
+                                        outln!(out);
+                                    }
                                 }
                                 // Gemini returns an empty string as the
                                 // tool ID which the Anthropic API is not
@@ -395,10 +398,12 @@ pub async fn send_to_openai(
                                 // Sometimes the content is simply a no-op empty string (deepseek)
                                 && !content.is_empty()
                             {
-                                outln!(out);
-                                outln!(out);
-                                outln!(out, "🧠 end");
-                                outln!(out);
+                                if visible_reasoning {
+                                    outln!(out);
+                                    outln!(out);
+                                    outln!(out, "🧠 end");
+                                    outln!(out);
+                                }
                             }
                             text_accumulator.acc(content, out);
                         } else if let Some(content) =
@@ -406,10 +411,14 @@ pub async fn send_to_openai(
                         {
                             if reasoning_accumulator.printed_text.is_empty() && !content.is_empty()
                             {
-                                outln!(out, "🧠 begin");
-                                outln!(out);
+                                if visible_reasoning {
+                                    outln!(out, "🧠 begin");
+                                    outln!(out);
+                                }
                             }
-                            reasoning_accumulator.acc(content, out);
+                            let noop_out = Out::noop();
+                            reasoning_accumulator
+                                .acc(content, if visible_reasoning { out } else { &noop_out });
                         } else if let Some(content) =
                             json_data["choices"][0]["message"]["content"].as_str()
                         {

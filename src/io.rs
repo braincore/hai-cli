@@ -916,6 +916,10 @@ impl Out {
         Out::new(StdioOutput::new())
     }
 
+    pub fn noop() -> Self {
+        Out::new(NoopOutput::new())
+    }
+
     /// Terminal capabilities of the backend. `TerminalCapability::None` while
     /// muted, since nothing we emit reaches a screen.
     pub fn terminal_capability(&self) -> TerminalCapability {

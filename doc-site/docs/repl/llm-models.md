@@ -87,6 +87,7 @@ delimited keys or key-values following the model name:
 | Opus-5.x   | `thinking` (`t`)  | none, setting key alone is sufficient                       |
 | Opus-5.x   | `summarize` (`s`) | none, setting key alone is sufficient                       |
 | DeepSeek   | `reasoning` (`r`) | `low` (`l`), `medium` (`m`), `high` (`h`)                   |
+| DeepSeek   | `loud` (`l`)      | setting key prints reasoning tokens                         |
 
 Examples:
 

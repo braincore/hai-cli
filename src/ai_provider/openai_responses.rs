@@ -120,6 +120,7 @@ struct ResponseState {
     text_accumulator: TextAccumulator,
     reasoning_accumulator: TextAccumulator,
     reasoning_ended: bool,
+    visible_reasoning: bool,
     /// Keyed by `output_index` so that ordering is preserved.
     tool_calls: BTreeMap<u64, JsonObjectAccumulator>,
     masked_strings: Vec<String>,
@@ -128,11 +129,12 @@ struct ResponseState {
 }
 
 impl ResponseState {
-    fn new(masked_strings: &[String]) -> Self {
+    fn new(masked_strings: &[String], visible_reasoning: bool) -> Self {
         ResponseState {
             text_accumulator: TextAccumulator::new(masked_strings.to_vec()),
             reasoning_accumulator: TextAccumulator::new(masked_strings.to_vec()),
             reasoning_ended: false,
+            visible_reasoning,
             tool_calls: BTreeMap::new(),
             masked_strings: masked_strings.to_vec(),
             usage: None,
@@ -141,11 +143,15 @@ impl ResponseState {
 
     fn end_reasoning(&mut self, out: &Out) {
         if !self.reasoning_ended && !self.reasoning_accumulator.printed_text.is_empty() {
-            self.reasoning_accumulator.end(out);
-            outln!(out);
-            outln!(out);
-            outln!(out, "🧠 end");
-            outln!(out);
+            if self.visible_reasoning {
+                self.reasoning_accumulator.end(out);
+                outln!(out);
+                outln!(out);
+                outln!(out, "🧠 end");
+                outln!(out);
+            } else {
+                self.reasoning_accumulator.end(&Out::noop());
+            }
             self.reasoning_ended = true;
         }
     }
@@ -155,10 +161,20 @@ impl ResponseState {
             return;
         }
         if self.reasoning_accumulator.printed_text.is_empty() {
-            outln!(out, "🧠 begin");
-            outln!(out);
+            if self.visible_reasoning {
+                outln!(out, "🧠 begin");
+                outln!(out);
+            }
         }
-        self.reasoning_accumulator.acc(delta, out);
+        let noop_out = Out::noop();
+        self.reasoning_accumulator.acc(
+            delta,
+            if self.visible_reasoning {
+                out
+            } else {
+                &noop_out
+            },
+        );
     }
 
     fn on_text_delta(&mut self, delta: &str, out: &Out) {
@@ -399,6 +415,7 @@ pub async fn send_to_openai(
     #[allow(unused_variables)] debug: bool,
     reasoning_effort: &Option<OpenAiReasoningEffort>,
     verbosity: &Option<OpenAiVerbosity>,
+    visible_reasoning: bool,
     use_automatic_caching: bool,
 ) -> Result<AiProviderResponse, Box<dyn Error>> {
     // Register ctrl+c interrupt handler
@@ -549,7 +566,7 @@ pub async fn send_to_openai(
         return Err(format!("{}: {}", status, body).into());
     }
 
-    let mut state = ResponseState::new(masked_strings);
+    let mut state = ResponseState::new(masked_strings, visible_reasoning);
     // Raw bytes are buffered so multi-byte UTF-8 chars split across chunks
     // are decoded correctly.
     let mut buffer: Vec<u8> = Vec::new();

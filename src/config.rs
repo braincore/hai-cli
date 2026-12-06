@@ -536,16 +536,14 @@ pub fn parse_gpt5_opts(opts: Vec<&str>, support_gpt52: bool) -> Gpt5Options {
 
 pub fn parse_deepseek_v4_opts(opts: Vec<&str>) -> DeepSeekV4Options {
     let mut reasoning_effort = None;
+    let mut visible_reasoning = None;
     for opt in opts {
         let mut kv = opt.split('=');
         let key = match kv.next() {
             Some(k) => k,
             None => continue,
         };
-        let value = match kv.next() {
-            Some(v) => v,
-            None => continue,
-        };
+        let value = kv.next().unwrap_or("true");
         match key {
             "r" | "reasoning" => {
                 reasoning_effort = match value {
@@ -561,12 +559,25 @@ pub fn parse_deepseek_v4_opts(opts: Vec<&str>) -> DeepSeekV4Options {
                     }
                 };
             }
+            "l" | "loud" => {
+                visible_reasoning = match value {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => {
+                        println!("ignoring unknown loud value: {}", value);
+                        continue;
+                    }
+                };
+            }
             _ => {
                 println!("ignoring unknown option: {}", key);
             }
         }
     }
-    DeepSeekV4Options { reasoning_effort }
+    DeepSeekV4Options {
+        reasoning_effort,
+        visible_reasoning,
+    }
 }
 
 pub fn parse_gemini_opts(opts: Vec<&str>) -> GeminiOptions {
@@ -1585,6 +1596,7 @@ impl AnthropicModel {
 #[derive(Debug)]
 pub struct DeepSeekV4Options {
     pub reasoning_effort: Option<OpenAiReasoningEffort>,
+    pub visible_reasoning: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -2503,6 +2515,19 @@ pub fn openai_temperature_deprecated(model: &AiModel) -> bool {
 
 // --
 
+pub fn visible_reasoning(model: &AiModel) -> bool {
+    match model {
+        AiModel::DeepSeek(DeepSeekModel::DeepSeekV41Flash(opts)) => {
+            opts.visible_reasoning.unwrap_or(false)
+        }
+        // FUTURE: Add config parameter for local LLMs
+        AiModel::LlamaCpp(_) | AiModel::Ollama(_) => true,
+        _ => false,
+    }
+}
+
+// --
+
 /// # Returns
 /// (Option<thinking>, Option<thinking_display>, Option<effort>)
 pub fn anthropic_model_modern_opts(
@@ -2982,6 +3007,7 @@ pub fn choose_init_ai_model(cfg: &Config) -> AiModel {
     } else if get_deepseek_api_key(cfg).is_some() {
         AiModel::DeepSeek(DeepSeekModel::DeepSeekV41Flash(DeepSeekV4Options {
             reasoning_effort: None,
+            visible_reasoning: None,
         }))
     } else if get_google_api_key(cfg).is_some() {
         AiModel::Google(GoogleModel::Gemini38Flash(GeminiOptions {

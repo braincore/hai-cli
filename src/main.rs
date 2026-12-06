@@ -2463,6 +2463,7 @@ pub async fn prompt_ai(
                     debug,
                     openai_reasoning_effort,
                     openai_verbosity,
+                    config::visible_reasoning(&session.ai),
                     session.prompt_cache,
                 )
                 .await
@@ -2483,6 +2484,7 @@ pub async fn prompt_ai(
                     debug,
                     openai_reasoning_effort,
                     openai_verbosity,
+                    config::visible_reasoning(&session.ai),
                     deepseek_flatten_nonuser_content,
                 )
                 .await

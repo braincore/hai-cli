@@ -8136,6 +8136,7 @@ pub async fn process_cmd(
                     config::AiModel::DeepSeek(config::DeepSeekModel::DeepSeekV41Flash(
                         config::DeepSeekV4Options {
                             reasoning_effort: None,
+                            visible_reasoning: None,
                         },
                     )),
                     config::AiModel::Xai(config::XaiModel::Grok46),
