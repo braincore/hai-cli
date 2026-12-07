@@ -1061,7 +1061,7 @@ async fn repl(
 
             editor_prompt.set_incognito(incognito);
             editor_prompt.set_agentic(session.agentic);
-            editor_prompt.set_is_dev(env::var("HAI_BASE_URL").is_ok());
+            editor_prompt.set_is_dev(env::var("HAI_BASE_API_URL").is_ok());
             if multiple_accounts {
                 editor_prompt.set_username(
                     session

@@ -1241,6 +1241,10 @@ async fn authenticate(
                 .send(Message::Text(Utf8Bytes::from(
                     &serde_json::to_string(&ClientMessageAuthResponse::Ok {
                         version: env!("CARGO_PKG_VERSION").into(),
+                        // These could be set, but don't think it's necessary
+                        // for kernel users to have separately from gateway.
+                        base_api_url: None,
+                        base_pub_url: None,
                     })
                     .unwrap(),
                 )))

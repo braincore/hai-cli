@@ -1392,6 +1392,12 @@ async fn handle_websocket_connection(
         .send(Message::Text(Utf8Bytes::from(
             &serde_json::to_string(&ClientMessageAuthResponse::Ok {
                 version: env!("CARGO_PKG_VERSION").into(),
+                // If set, append /<route> to the URL
+                base_api_url: std::env::var("HAI_BASE_API_URL").ok(),
+                // If set, replace <username> in the URL with the actual
+                // username. Then, append the asset path to form the full
+                // public URL including the prefix `/`.
+                base_pub_url: std::env::var("HAI_BASE_PUB_URL").ok(),
             })
             .unwrap(),
         )))
@@ -1511,7 +1517,11 @@ pub struct ClientMessageAuthRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = ".tag", rename_all = "snake_case")]
 pub enum ClientMessageAuthResponse {
-    Ok { version: String },
+    Ok {
+        version: String,
+        base_api_url: Option<String>,
+        base_pub_url: Option<String>,
+    },
     BadToken,
     BadRequest,
 }

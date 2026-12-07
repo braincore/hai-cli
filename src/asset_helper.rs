@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::env;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -180,17 +181,23 @@ pub fn is_private_asset_pool(asset_name: &str) -> bool {
 
 // --
 
+pub fn get_public_asset_base_url() -> String {
+    match env::var("HAI_BASE_PUB_URL") {
+        Ok(value) => value,
+        _ => "https://<username>.hai.dog".to_string(),
+    }
+}
+
 /// Constructs the publicly accessible URL for an asset.
 pub fn get_public_asset_url(asset_name: &str) -> Option<String> {
-    let (username, asset_path) = if asset_name.starts_with("/")
-        && let Some(pos) = asset_name[1..].find('/')
-    {
-        asset_name.split_at(pos + 1)
-    } else {
+    let rest = asset_name.strip_prefix('/')?;
+    if rest.starts_with("s/") {
         return None;
-    };
-    let username = &username[1..];
-    Some(format!("https://{username}.hai.dog{asset_path}"))
+    }
+    let pos = rest.find('/')?;
+    let (username, asset_path) = rest.split_at(pos);
+    let base = get_public_asset_base_url().replace("<username>", username);
+    Some(base + asset_path)
 }
 
 // --
