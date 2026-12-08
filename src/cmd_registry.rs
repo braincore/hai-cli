@@ -1600,7 +1600,7 @@ add it to the toolbox.
             "prefix",
             OptType::Str,
             None,
-            "Filter results by asset name prefix",
+            "Filter results by asset name prefix. Common: 'chat/' for old chats; 'memory/' for long-term memory.",
         )])
         .with_traits(Traits::NONE.assets_ro()),
     ),
