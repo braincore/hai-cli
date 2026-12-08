@@ -16,7 +16,7 @@ pub struct LogEntry {
     pub ts: chrono::DateTime<chrono::Local>,
     pub message: chat::Message,
     pub tokens: u32,
-    /// If bool true, log_entry from task-mode step.
+    /// If bool true, log_entry from task step.
     pub retention_policy: (bool, LogEntryRetentionPolicy),
     pub model: Option<String>,
     /// Applicable to a subset of `user` role messages. Specifically, messages

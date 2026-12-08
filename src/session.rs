@@ -1133,7 +1133,7 @@ pub fn get_web_base_url() -> String {
 /// Abridges history in three ways:
 /// 1. Only includes User and Assistant messages.
 /// 2. Truncates each message to the first 100 characters.
-/// 3. Limits the total number of messages to 10.
+/// 3. Limits the total number of messages to 10 (not including task steps).
 pub fn get_abridged_history(history: &[db::LogEntry]) -> String {
     let mut result = String::new();
     let mut count = 0;
@@ -1184,7 +1184,10 @@ pub fn get_abridged_history(history: &[db::LogEntry]) -> String {
         // Add the formatted message
         result.push_str(&format!("{}: {}", role_str, truncated_content));
 
-        count += 1;
+        if !entry.retention_policy.0 {
+            // Include task steps without counting them towards limit
+            count += 1;
+        }
     }
 
     result
