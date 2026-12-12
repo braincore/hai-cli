@@ -1137,14 +1137,6 @@ pub static REGISTRY: &[Entry] = &[
         .for_audience(Audience::UserOnly)
         .with_traits(Traits::NONE.account().net().interactive()),
     ),
-    Entry::Cmd(cmd(
-        Slash,
-        Cow::Borrowed("whois"),
-        Cow::Borrowed("account"),
-        Cow::Borrowed(&[arg("username", Username, Required)]),
-        Doc::new("Look up a user").user("try `ken`"),
-    )
-    .with_traits(Traits::NONE.net())),
     Entry::Cmd(
         cmd(
             Slash,
@@ -2617,6 +2609,32 @@ add it to the toolbox.
         })
         .with_traits(Traits::NONE.net().messaging()),
     ),
+    //
+    // User
+    //
+    section(
+        Some("User"),
+        None,
+        &[Anchor::Family("user")],
+    ),
+    Entry::Cmd(cmd(
+        Slash,
+        Cow::Borrowed("user-profile"),
+        Cow::Borrowed("user"),
+        Cow::Borrowed(&[arg("username", Username, Required)]),
+        Doc::new("Look up a user").user("try `ken`"),
+    )
+    .alias(&["whois"])
+    .with_traits(Traits::NONE.net())),
+    Entry::Cmd(cmd(
+        Slash,
+        Cow::Borrowed("user-search"),
+        Cow::Borrowed("user"),
+        Cow::Borrowed(&[arg("q", Username, Required)]),
+        Doc::new("Search for users by matching username"),
+    )
+    .alias(&["whois"])
+    .with_traits(Traits::NONE.net())),
     //
     // Web search
     //

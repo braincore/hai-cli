@@ -210,6 +210,10 @@ pub enum Cmd {
     Email(EmailCmd),
     /// Send a notification
     Notif(NotifCmd),
+    /// Look up a user
+    UserProfile(UserProfileCmd),
+    /// Search for users by matching username
+    UserSearch(UserSearchCmd),
     /// Execute AI-defined function
     FnExec(FnExecCmd),
     /// List all AI-defined functions
@@ -1040,6 +1044,18 @@ pub struct NotifCmd {
     pub title: String,
     /// Body of the notification
     pub body: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UserProfileCmd {
+    /// Username of the user to look up
+    pub username: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct UserSearchCmd {
+    /// Query to search for matching usernames
+    pub q: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1984,6 +2000,12 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
             title: r.take(0),
             body: r.body.take(),
         }),
+
+        // User
+        "user-profile" => Cmd::UserProfile(UserProfileCmd {
+            username: r.take(0),
+        }),
+        "user-search" => Cmd::UserSearch(UserSearchCmd { q: r.take(0) }),
 
         // Web search
         "web-search" => Cmd::WebSearch(WebSearchCmd {

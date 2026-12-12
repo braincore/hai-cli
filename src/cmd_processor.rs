@@ -6583,6 +6583,117 @@ pub async fn process_cmd(
             };
             ProcessCmdResult::loop_next()
         }
+        cmd::Cmd::UserProfile(cmd::UserProfileCmd { username }) => {
+            use api::types::account::AccountWhoisArg;
+            match api_client
+                .account_whois(AccountWhoisArg {
+                    username: username.clone(),
+                })
+                .await
+            {
+                Ok(res) => {
+                    let mut whois_lines = vec![];
+
+                    whois_lines.push(format!("Username: {}", res.username));
+
+                    let naive_datetime =
+                        chrono::NaiveDateTime::parse_from_str(&res.joined_on, "%Y-%m-%dT%H:%M:%SZ")
+                            .expect("Failed to parse datetime");
+                    let date_only = naive_datetime.format("%Y-%m-%d").to_string();
+                    whois_lines.push(format!("Joined: {}", date_only));
+
+                    match asset_reader::get_asset_using_cache(
+                        asset_blob_cache.clone(),
+                        &api_client,
+                        &format!("/{}/profile.json", username),
+                        true,
+                        session
+                            .access
+                            .as_ref()
+                            .map(|v| v.iter().collect::<Vec<_>>())
+                            .as_deref(),
+                    )
+                    .await
+                    {
+                        Ok((contents, _entry)) => match parse_profile(&contents) {
+                            Some(p) => {
+                                if let Some(name) = &p.name {
+                                    whois_lines.push(format!("Name: {}", name));
+                                }
+                                if let Some(bio) = &p.bio {
+                                    whois_lines.push(format!("Bio: {}", bio));
+                                }
+                                if let Some(loc) = &p.location {
+                                    whois_lines.push(format!("Location: {}", loc));
+                                }
+                                if !p.links.is_empty() {
+                                    whois_lines.push("Links:".to_string());
+                                    for (url, title) in &p.links {
+                                        match title {
+                                            Some(t) => {
+                                                whois_lines.push(format!("  - {} ({})", t, url))
+                                            }
+                                            None => whois_lines.push(format!("  - {}", url)),
+                                        }
+                                    }
+                                }
+                            }
+                            None => {}
+                        },
+                        Err(_e) => {}
+                    };
+
+                    whois_lines.push("".to_string());
+                    whois_lines.push("Published Tasks:".to_string());
+
+                    if res.tasks.is_empty() {
+                        whois_lines.push("—".to_string());
+                    } else {
+                        for task in &res.tasks {
+                            whois_lines.push(format!("  - {}", task.task_fqn.to_string()));
+                        }
+                        whois_lines.push("".to_string());
+                        whois_lines.push("Use `/task-cat <task_name>` to learn more".to_string());
+                    }
+                    let whois_output = whois_lines.join("\n");
+                    outln!(io, "{}", whois_output);
+                }
+                Err(e) => {
+                    errorln!(io, "{}", e);
+                }
+            }
+            ProcessCmdResult::loop_next()
+        }
+        cmd::Cmd::UserSearch(cmd::UserSearchCmd { q }) => {
+            if q.len() >= 3 {
+                use api::types::account::AccountSearchArg;
+                match api_client
+                    .account_search(AccountSearchArg { q: q.clone() })
+                    .await
+                {
+                    Ok(res) => {
+                        for user in &res.users {
+                            if user.username == q {
+                                outln!(io, "{}", q);
+                                break;
+                            }
+                        }
+                        for user in &res.users {
+                            if user.username != q {
+                                outln!(io, "{}", user.username);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errorln!(io, "{}", e);
+                    }
+                }
+            } else {
+                errorln!(io, "Query must be at least 3 characters")
+            }
+            ProcessCmdResult::loop_next()
+        }
         cmd::Cmd::Fns => {
             if session.ai_defined_fns.is_empty() {
                 outln!(io, "No AI-defined functions available.");
@@ -9259,4 +9370,48 @@ fn check_interactive_output(io: &Io) -> bool {
     } else {
         true
     }
+}
+
+// --
+
+pub struct UserProfile {
+    pub name: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub links: Vec<(String, Option<String>)>, // (url, title)
+}
+
+/// Trimmed string field, cut to `max` chars.
+///
+/// Missing, empty or non-string gives None.
+fn get_str(v: &serde_json::Value, key: &str, max: usize) -> Option<String> {
+    let s = v.get(key)?.as_str()?.trim();
+    (!s.is_empty()).then(|| s.chars().take(max).collect())
+}
+
+pub fn parse_profile(bytes: &[u8]) -> Option<UserProfile> {
+    if bytes.len() > 16 * 1024 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let links = v
+        .get("links")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| {
+                    let url = get_str(l, "url", 128).filter(|u| u.starts_with("https://"))?;
+                    Some((url, get_str(l, "title", 64)))
+                })
+                .take(10)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(UserProfile {
+        name: get_str(&v, "name", 48),
+        bio: get_str(&v, "bio", 192),
+        location: get_str(&v, "location", 64),
+        links,
+    })
 }

@@ -33,14 +33,6 @@ To check the active account and see all available accounts, use:
 
 You must have previously logged into this account.
 
-## Who-is
-
-To get information about a user including the tasks they've published, use:
-
-```
-/whois <username>
-```
-
 ## Subscribe to support the project
 
 ```
@@ -57,4 +49,21 @@ Benefits include:
 
 ```
 /account-balance
+```
+
+## User profile
+
+To get information about a user including the tasks they've published, use:
+
+```
+/user-profile <username>
+/whois <username>
+```
+
+## User search
+
+To search for `hai` users, use:
+
+```
+/user-search <username-query>
 ```

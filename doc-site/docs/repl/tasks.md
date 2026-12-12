@@ -105,7 +105,7 @@ You can find tasks that other users have published using:
 To see tasks published by a specific user, use:
 
 ```
-/whois <username>
+/user-profile <username>
 ```
 
 ### Run a specific version
@@ -168,7 +168,7 @@ description = "A demo task to learn how to write them."
 #    "hai >= 1.19.0"
 #]
 
-# Uncomment to hide this task from your /whois profile and search
+# Uncomment to hide this task from your /user-profile and search
 # unlisted = true
 
 # List of repl-commands to execute to setup the task
@@ -198,7 +198,7 @@ now run the task from this local file:
 | `version`     | Must be a [semantic version](https://semver.org/) (semver). |
 | `description` | Explain what the task is for. Helps for task search. |
 | `dependencies`| Require the `hai` client to satisfy a semver. Useful if the task uses a command that only became available after a certain version. |
-| `unlisted`    | Hides the task from search and your /whois profile. |
+| `unlisted`    | Hides the task from search and your /user-profile. |
 | `steps`       | Every step is something you could have typed yourself into the CLI. At the conclusion of the steps, the user takes over with the context fully populated. |
 
 ### Publish a task
