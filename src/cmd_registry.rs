@@ -834,6 +834,10 @@ pub const ASSET_NAMING: &str = "\
 Asset names beginning with `/<username>` are public assets readable by anyone.
 The REPL expands names beginning with `//` to `/<username>/`.
 
+Asset names beginning with `/s/<u1>+<u2>` are shared assets between users
+`<u1>` and `<u2>` (n-way shared assets are supported). Do not interpret `s` as
+a username.
+
 Asset names can use ASCII letters, digits, `-` `_` `.` `(` `)` `/`, plus any
 non-ASCII character except whitespace and control characters. `:` is reserved
 for attachments.";
@@ -863,6 +867,13 @@ while reducing token count. The filter is defined in the `reader_view` metadata
 key of the asset or the `format_reader_view` metadata key of the asset
 indicated by `format_doc`.";
 
+pub const ASSET_ENCRYPTION_DOC: &str = "\
+Encryption/decryption of assets is handled automatically and transparently.
+When writing to a private or shared asset, the content is encrypted and the
+per-asset per-user key is added to the asset's metadata. Commands such as
+`/asset-crypt-grant` are for manual overrides.
+";
+
 pub const HAI_SCHEME_DOC: &str = "\
 If the io-backend is a websocket, you can make asset references
 in markdown into links with the following link format using a custom protocol:
@@ -870,6 +881,7 @@ in markdown into links with the following link format using a custom protocol:
 
 For example:
 - hai:/<username>/a/b/c (public asset)
+- hai:/s/<u1>+<u2>/a/b/c (shared asset)
 - hai:a/b/c (private asset)
 - hai::<entry_id> (asset by ID)
 - hai:a/b@/hai/app/ab (open a/b with app /hai/app/ab)";
@@ -2223,6 +2235,7 @@ add it to the toolbox.
     note(ASSET_ID_DOC, &[Anchor::Family("asset")]),
     note(ASSET_READER_VIEW_DOC, &[Anchor::Family("asset")]),
     note(HAI_SCHEME_DOC, &[Anchor::Family("asset")]),
+    note(ASSET_ENCRYPTION_DOC, &[Anchor::Family("asset")]),
     //
     // Chats
     //
