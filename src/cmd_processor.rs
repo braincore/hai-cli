@@ -4503,6 +4503,13 @@ pub async fn process_cmd(
                 }
             };
 
+            // Support importing into an asset-log by checking if the target is
+            // already a log.
+            let is_push = asset_reader::get_asset_entry(api_client, &target_asset_name, true)
+                .await
+                .map(|e| e.entry.asset.kind == AssetKind::Log)
+                .unwrap_or(false);
+
             let akm_info = match asset_crypt::choose_akm_for_asset_by_name(
                 io,
                 asset_blob_cache.clone(),
@@ -4531,7 +4538,7 @@ pub async fn process_cmd(
                         asset_name: target_asset_name.clone(),
                         asset_entry_ref: None,
                         new_contents: asset_contents,
-                        is_push: false,
+                        is_push,
                         put_conflict_policy: None,
                         replace_conflict_policy: None,
                         api_client: api_client.clone(),

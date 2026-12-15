@@ -1752,7 +1752,8 @@ add it to the toolbox.
                 arg("name", AssetName { glob_ok: false }, Required),
                 arg("path", FilePath { accepts: FilePathAccepts::File, glob_ok: false }, Required),
             ]),
-            Doc::new("Import a local path into an asset"),
+            Doc::new("Import a local path into an asset. ")
+                .more("If the target asset is a log, pushes."),
         )
         .with_traits(Traits::NONE.assets()),
     ),
