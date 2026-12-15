@@ -254,8 +254,6 @@ pub enum Cmd {
     AccountSubscribe,
     /// Setup inbox
     InboxSetup,
-    /// Get whois info for a user
-    Whois(WhoisCmd),
     /// See cost of models
     Cost,
     /// Web search
@@ -1128,11 +1126,6 @@ pub struct AccountLogoutCmd {
 }
 
 #[derive(Clone, Debug)]
-pub struct WhoisCmd {
-    pub username: String,
-}
-
-#[derive(Clone, Debug)]
 pub struct WebSearchCmd {
     pub q: String,
     pub n: u32,
@@ -1558,9 +1551,6 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
         }),
         "account-balance" => Cmd::AccountBalance,
         "account-subscribe" => Cmd::AccountSubscribe,
-        "whois" => Cmd::Whois(WhoisCmd {
-            username: r.take(0),
-        }),
         "hai-router" => Cmd::HaiRouter(HaiRouterCmd {
             // ArgKind::Enum already restricted this to on|off.
             on: Some(r.arg(0) == "on"),

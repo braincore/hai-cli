@@ -2633,7 +2633,6 @@ add it to the toolbox.
         Cow::Borrowed(&[arg("q", Username, Required)]),
         Doc::new("Search for users by matching username"),
     )
-    .alias(&["whois"])
     .with_traits(Traits::NONE.net())),
     //
     // Web search

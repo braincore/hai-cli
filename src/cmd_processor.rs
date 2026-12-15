@@ -7989,59 +7989,6 @@ pub async fn process_cmd(
             }
             ProcessCmdResult::loop_next()
         }
-        cmd::Cmd::Whois(cmd::WhoisCmd { username }) => {
-            use api::types::account::AccountWhoisArg;
-            match api_client
-                .account_whois(AccountWhoisArg {
-                    username: username.clone(),
-                })
-                .await
-            {
-                Ok(res) => {
-                    let mut whois_lines = vec![];
-
-                    whois_lines.push(format!("Username: {}", res.username));
-
-                    let naive_datetime =
-                        chrono::NaiveDateTime::parse_from_str(&res.joined_on, "%Y-%m-%dT%H:%M:%SZ")
-                            .expect("Failed to parse datetime");
-
-                    let date_only = naive_datetime.format("%Y-%m-%d").to_string();
-                    whois_lines.push(format!("Joined: {}", date_only));
-
-                    if let Some(name) = res.name {
-                        whois_lines.push(format!("Name: {}", name));
-                    }
-                    if let Some(bio) = res.bio {
-                        whois_lines.push(format!("Bio: {}", bio));
-                    }
-                    whois_lines.push("".to_string());
-                    whois_lines.push("Published Tasks:".to_string());
-
-                    if res.tasks.is_empty() {
-                        whois_lines.push("—".to_string());
-                    } else {
-                        for task in &res.tasks {
-                            whois_lines.push(task.task_fqn.to_string());
-                        }
-                        whois_lines.push("".to_string());
-                        whois_lines.push("Use `/task-cat <task_name>` to learn more".to_string());
-                    }
-                    let whois_output = whois_lines.join("\n");
-                    outln!(io, "{}", whois_output);
-                    if let Some(account) = &session.account
-                        && account.username == username
-                    {
-                        outln!(io);
-                        outln!(io, "To set a name or bio, run: `/task hai/account-update`");
-                    }
-                }
-                Err(e) => {
-                    errorln!(io, "{}", e);
-                }
-            }
-            ProcessCmdResult::loop_next()
-        }
         cmd::Cmd::WebSearch(cmd::WebSearchCmd {
             q,
             n,
