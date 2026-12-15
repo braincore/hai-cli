@@ -108,6 +108,33 @@ fn is_glob_char(c: char) -> bool {
 
 // --
 
+/// Splits an asset reference of the form `<asset_name>@<rev_id>`.
+///
+/// `@` is not a valid asset-name otherwise. An empty rev (`<asset_name>@`) is
+/// treated as no rev.
+pub fn split_asset_rev(asset_ref: &str) -> (&str, Option<&str>) {
+    match asset_ref.split_once('@') {
+        Some((name, rev)) if !rev.is_empty() => (name, Some(rev)),
+        Some((name, _)) => (name, None),
+        None => (asset_ref, None),
+    }
+}
+
+/// Inverse of `split_asset_rev`.
+pub fn join_asset_rev(asset_name: &str, rev_id: Option<&str>) -> String {
+    match rev_id {
+        Some(rev_id) => format!("{}@{}", asset_name, rev_id),
+        None => asset_name.to_string(),
+    }
+}
+
+/// Check if char is plausible for a rev-id (url-safe b64).
+pub fn is_rev_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+// --
+
 /// Returns the `relpath` from a shared asset: `/s/<members>/<relpath>`
 ///
 /// None if not a shared asset.

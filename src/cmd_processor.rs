@@ -3045,7 +3045,7 @@ pub async fn process_cmd(
             let asset_names = futures::future::join_all(
                 asset_names
                     .iter()
-                    .map(|name| resolve_asset_name(&io.out, name, session)),
+                    .map(|name| resolve_asset_name_with_rev(&io.out, name, session)),
             )
             .await;
 
@@ -3099,9 +3099,10 @@ pub async fn process_cmd(
                             Ok(asset_reader::AssetFetchResult {
                                 data: asset_contents,
                                 metadata: Some(md_contents),
-                                asset_entry,
+                                asset: asset_info,
                             }) => {
-                                match asset_crypt::maybe_decrypt_asset_contents(
+                                let (base_name, rev_id) = asset_helper::split_asset_rev(asset_name);
+                                match asset_crypt::maybe_decrypt_asset_contents_with_latest_md_fallback(
                                     io,
                                     asset_blob_cache.clone(),
                                     session.asset_keyring.clone(),
@@ -3111,13 +3112,17 @@ pub async fn process_cmd(
                                         .as_ref()
                                         .map(|a| KeyRecipient::User(a.username.clone()))
                                         .as_ref(),
+                                    base_name,
                                     asset_contents,
                                     Some(&md_contents),
+                                    // Older revisions may need the latest
+                                    // metadata to decrypt.
+                                    rev_id.is_some(),
                                 )
                                 .await
                                 {
                                     Ok(decrypted_asset_contents) => {
-                                        (decrypted_asset_contents, asset_entry)
+                                        (decrypted_asset_contents, asset_info)
                                     }
                                     Err(e) => {
                                         errorln!(
@@ -3133,8 +3138,8 @@ pub async fn process_cmd(
                             Ok(asset_reader::AssetFetchResult {
                                 data: asset_contents,
                                 metadata: None,
-                                asset_entry,
-                            }) => (asset_contents.clone(), asset_entry),
+                                asset: asset_info,
+                            }) => (asset_contents.clone(), asset_info),
                             Err(e) => {
                                 match e {
                                     asset_reader::GetAssetError::AccessDenied => {
@@ -3214,7 +3219,7 @@ pub async fn process_cmd(
                                     },
                                     &asset_contents_string,
                                     &asset_name,
-                                    Some(&format!("rev_id={}", asset_entry.asset.rev_id)),
+                                    Some(&format!("rev_id={}", asset_entry.rev_id)),
                                     show_line_numbers,
                                 );
                                 let asset_contents_with_delimeters = match view_notice {
@@ -3304,10 +3309,7 @@ pub async fn process_cmd(
                                                     "ASSET-PDF-TEXT-EXTRACTED",
                                                     pdf_as_markdown,
                                                     &asset_name,
-                                                    Some(&format!(
-                                                        "rev_id={}",
-                                                        asset_entry.asset.rev_id
-                                                    )),
+                                                    Some(&format!("rev_id={}", asset_entry.rev_id)),
                                                     false,
                                                 );
                                             let token_count = bpe_tokenizer
@@ -3551,7 +3553,7 @@ pub async fn process_cmd(
         cmd::Cmd::AssetRevisions(cmd::AssetRevisionsCmd {
             asset_name,
             count,
-            show_line_numbers,
+            full,
         }) => {
             let asset_name = resolve_asset_name(&io.out, &asset_name, session).await;
             if !session_check_asset_access(io, api_client, session, &asset_name, true, false).await
@@ -3559,128 +3561,202 @@ pub async fn process_cmd(
                 return ProcessCmdResult::loop_next();
             }
 
-            let mut history_entries = vec![];
-
             use crate::api::types::asset::{
                 AssetRevisionIterArg, AssetRevisionIterNextArg, EntryRef, RevisionIterDirection,
             };
 
-            let mut remaining = count;
-            let mut revision_cursor = match api_client
+            let count = count.unwrap_or(10);
+
+            const PAGE_SIZE: u32 = 100;
+            let page_limit = |fetched: usize| -> u32 {
+                (count as usize)
+                    .saturating_sub(fetched)
+                    .min(PAGE_SIZE as usize) as u32
+            };
+
+            // (revision, starts_fork): `starts_fork` marks the first revision
+            // of a parent revision-chain that the asset was forked from.
+            let mut revisions: Vec<(crate::api::types::asset::AssetRevision, bool)> = vec![];
+            let mut iter_res = match api_client
                 .asset_revision_iter(AssetRevisionIterArg {
                     entry_ref: EntryRef::Name(asset_name.clone()),
-                    limit: 1,
+                    limit: page_limit(0),
                     direction: RevisionIterDirection::Older,
                 })
                 .await
             {
-                Ok(iter_res) => {
-                    outln!(
-                        io,
-                        "Total Revisions (approximate): {}",
-                        iter_res.approx_remaining
-                    );
-                    outln!(io);
-                    for revision in iter_res.revisions {
-                        if let Some(n) = remaining {
-                            if n == 0 {
-                                break;
-                            }
-                            remaining = Some(n - 1);
-                        }
-                        if let Some(history_entry) = print_revision(
-                            io,
-                            asset_blob_cache.clone(),
-                            &api_client,
-                            &asset_name,
-                            show_line_numbers,
-                            &revision,
-                            session,
-                        )
-                        .await
-                        {
-                            history_entries.push(history_entry);
-                        }
-                    }
-                    iter_res.next
-                }
+                Ok(res) => (res.revisions, res.next),
                 Err(e) => {
                     errorln!(io, "failed to get revisions: {}", e);
                     return ProcessCmdResult::loop_next();
                 }
             };
-            if revision_cursor.is_none() {
-                return ProcessCmdResult::loop_next().with_history_entries(history_entries);
-            }
+            let mut next_is_fork = false;
             loop {
-                if let Some(n) = remaining {
-                    if n == 0 {
-                        break;
-                    }
-                    remaining = Some(n - 1);
-                } else {
-                    let was_recording = io.record_off();
-                    outln!(io, "Press any key to continue... CTRL+C to stop");
-                    io.record_set(was_recording);
-                    let _ = crossterm::terminal::enable_raw_mode();
-                    if let Ok(crossterm::event::Event::Key(key_event)) = crossterm::event::read() {
-                        // Stop on Ctrl+C
-                        if key_event.code == crossterm::event::KeyCode::Char('c')
-                            && key_event
-                                .modifiers
-                                .contains(crossterm::event::KeyModifiers::CONTROL)
-                        {
-                            let _ = crossterm::terminal::disable_raw_mode();
-                            return ProcessCmdResult::loop_next()
-                                .with_history_entries(history_entries);
-                        }
-                    }
-                    let _ = crossterm::terminal::disable_raw_mode();
+                let (page, next) = iter_res;
+                for (i, rev) in page.into_iter().enumerate() {
+                    revisions.push((rev, i == 0 && next_is_fork));
                 }
-                if let Some(next) = revision_cursor {
-                    revision_cursor = match api_client
-                        .asset_revision_iter_next(AssetRevisionIterNextArg {
-                            cursor: next.cursor,
-                            limit: 1,
-                        })
-                        .await
-                    {
-                        Ok(iter_next_res) => {
-                            let was_recording = io.record_off();
-                            outln!(
-                                io,
-                                "Remaining Revisions (approximate): {}",
-                                iter_next_res.approx_remaining
-                            );
-                            outln!(io);
-                            io.record_set(was_recording);
-                            for revision in iter_next_res.revisions {
-                                if let Some(history_entry) = print_revision(
-                                    io,
-                                    asset_blob_cache.clone(),
-                                    &api_client,
-                                    &asset_name,
-                                    show_line_numbers,
-                                    &revision,
-                                    session,
-                                )
-                                .await
-                                {
-                                    history_entries.push(history_entry);
-                                }
-                            }
-                            iter_next_res.next
-                        }
-                        Err(e) => {
-                            errorln!(io, "failed to get revisions: {}", e);
-                            return ProcessCmdResult::loop_next();
-                        }
-                    };
-                } else {
+                let Some(next) = next else { break };
+                let limit = page_limit(revisions.len());
+                if limit == 0 {
                     break;
                 }
+                next_is_fork = next.is_fork;
+                iter_res = match api_client
+                    .asset_revision_iter_next(AssetRevisionIterNextArg {
+                        cursor: next.cursor,
+                        limit,
+                    })
+                    .await
+                {
+                    Ok(res) => (res.revisions, res.next),
+                    Err(e) => {
+                        errorln!(io, "failed to get revisions: {}", e);
+                        return ProcessCmdResult::loop_next();
+                    }
+                };
             }
-            ProcessCmdResult::loop_next().with_history_entries(history_entries)
+
+            if revisions.is_empty() {
+                outln!(io, "[no revisions]");
+                return ProcessCmdResult::loop_next();
+            }
+
+            let mut new_quick_index_vars = vec![];
+            if full {
+                // Full table rendering
+                let headers = [
+                    "#", "REV ID", "OP", "BY", "AGE", "SIZE", "HASH", "MD REV", "CON TYPE", "ENC",
+                    "TITLE",
+                ];
+                // Columns that are right-aligned.
+                let right_aligned = [0usize, 4, 5];
+                let mut rows: Vec<Vec<String>> = vec![];
+                for (i, (rev, starts_fork)) in revisions.iter().enumerate() {
+                    let md = rev.metadata.as_ref();
+                    let mut op = format_revision_op(&rev.op);
+                    if rev.redacted {
+                        op.push_str(" [redacted]");
+                    }
+                    if *starts_fork {
+                        op.push_str(" [fork]");
+                    }
+                    rows.push(vec![
+                        i.to_string(),
+                        rev.asset.rev_id.clone(),
+                        op,
+                        format_created_by(&rev.asset.created_by),
+                        format_time_delta(&rev.asset.ts),
+                        format_size(rev.asset.size),
+                        rev.asset
+                            .hash
+                            .as_deref()
+                            .map(|h| h.chars().take(12).collect())
+                            .unwrap_or_else(|| "-".to_string()),
+                        md.map(|md| md.rev_id.clone())
+                            .unwrap_or_else(|| "-".to_string()),
+                        md.and_then(|md| md.content_type.clone())
+                            .unwrap_or_else(|| "-".to_string()),
+                        if md.map_or(false, |md| md.content_encrypted.is_some()) {
+                            "🔒".to_string()
+                        } else {
+                            "".to_string()
+                        },
+                        md.and_then(|md| md.title.clone())
+                            .unwrap_or_else(|| "".to_string()),
+                    ]);
+                    new_quick_index_vars.push(asset_helper::join_asset_rev(
+                        &asset_name,
+                        Some(&rev.asset.rev_id),
+                    ));
+                }
+                let mut widths: Vec<usize> = headers.iter().map(|h| h.width()).collect();
+                for row in &rows {
+                    for (w, cell) in widths.iter_mut().zip(row) {
+                        *w = (*w).max(cell.width());
+                    }
+                }
+                let make_line = |cells: &[String]| -> String {
+                    cells
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cell)| {
+                            let pad = " ".repeat(widths[i].saturating_sub(cell.width()));
+                            if right_aligned.contains(&i) {
+                                format!("{}{}", pad, cell)
+                            } else {
+                                format!("{}{}", cell, pad)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("  ")
+                        .trim_end()
+                        .to_string()
+                };
+                let header_cells: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+                outln!(io, "{}", make_line(&header_cells));
+                let sep_cells: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+                outln!(io, "{}", make_line(&sep_cells));
+                for row in &rows {
+                    outln!(io, "{}", make_line(row));
+                }
+            } else {
+                // Simple rendering: one line per revision
+                let digits = count_digits(revisions.len() as u32) as usize;
+                let rev_w = revisions
+                    .iter()
+                    .map(|(r, _)| r.asset.rev_id.width())
+                    .max()
+                    .unwrap_or(0);
+                let ops: Vec<String> = revisions
+                    .iter()
+                    .map(|(r, _)| format_revision_op(&r.op))
+                    .collect();
+                let op_w = ops.iter().map(|o| o.width()).max().unwrap_or(0);
+                let bys: Vec<String> = revisions
+                    .iter()
+                    .map(|(r, _)| format_created_by(&r.asset.created_by))
+                    .collect();
+                let by_w = bys.iter().map(|b| b.width()).max().unwrap_or(0);
+                for (i, (rev, starts_fork)) in revisions.iter().enumerate() {
+                    if *starts_fork {
+                        outln!(io, "{:>digits$}  -- forked from --", "", digits = digits);
+                    }
+                    let age = format_time_delta(&rev.asset.ts);
+                    let redacted = if rev.redacted { "  [redacted]" } else { "" };
+                    outln!(
+                        io,
+                        "{:>digits$}  {}  {:<op_w$}  {:<by_w$}  {:>4} ago{}",
+                        i,
+                        format!("{:<rev_w$}", rev.asset.rev_id, rev_w = rev_w).yellow(),
+                        ops[i],
+                        bys[i],
+                        age,
+                        redacted,
+                        digits = digits,
+                        op_w = op_w,
+                        by_w = by_w,
+                    );
+                    new_quick_index_vars.push(asset_helper::join_asset_rev(
+                        &asset_name,
+                        Some(&rev.asset.rev_id),
+                    ));
+                }
+            }
+            if revisions.len() >= count as usize {
+                outln!(io, "[limited to {} revisions]", revisions.len());
+            }
+            session.quick_index_vars = new_quick_index_vars;
+            let was_recording = io.record_off();
+            outln!(io, "");
+            outln!(
+                io,
+                "Tip: view a revision with /asset-cat {}@<rev-id> (or $0, $1, etc.)",
+                asset_name
+            );
+            io.record_set(was_recording);
+            ProcessCmdResult::loop_next()
         }
         cmd::Cmd::AssetRevisionRedact(cmd::AssetRevisionRedactCmd { asset_name, rev_id }) => {
             let asset_name = resolve_asset_name(&io.out, &asset_name, session).await;
@@ -9047,6 +9123,19 @@ pub async fn resolve_asset_name(out: &Out, asset_name: &str, session: &SessionSt
     }
 }
 
+/// Like `resolve_asset_name`, but supports an optional `@<rev_id>` suffix.
+pub async fn resolve_asset_name_with_rev(
+    out: &Out,
+    asset_ref: &str,
+    session: &SessionState,
+) -> String {
+    // Quick vars may themselves resolve to `name@rev`
+    let asset_ref = resolve_quick_var(asset_ref, session).unwrap_or(asset_ref.to_string());
+    let (name, rev_id) = asset_helper::split_asset_rev(&asset_ref);
+    let resolved = resolve_asset_name(out, name, session).await;
+    asset_helper::join_asset_rev(&resolved, rev_id)
+}
+
 pub fn resolve_quick_var(asset_name: &str, session: &SessionState) -> Option<String> {
     if asset_name.starts_with('$') {
         let index = asset_name[1..].parse::<usize>().ok()?;
@@ -9109,11 +9198,8 @@ fn add_content_delimiters(
 
 // --
 
-fn mk_revision_header(revision: &crate::api::types::asset::AssetRevision) -> String {
-    let mut output = vec![format!("Revision ID: {}", revision.asset.rev_id)];
-
-    // Operation
-    let op_str = match revision.op {
+fn format_revision_op(op: &AssetEntryOp) -> String {
+    match op {
         AssetEntryOp::Add => "add".to_string(),
         AssetEntryOp::Push => "push".to_string(),
         AssetEntryOp::Delete => "delete".to_string(),
@@ -9122,10 +9208,23 @@ fn mk_revision_header(revision: &crate::api::types::asset::AssetRevision) -> Str
         AssetEntryOp::Metadata => "metadata".to_string(),
         AssetEntryOp::Move => "move".to_string(),
         AssetEntryOp::Acl => "acl".to_string(),
-        AssetEntryOp::Redact(ref redact_op) => format!("redact: {}", redact_op.redacted_rev_id),
+        AssetEntryOp::Redact(redact_op) => format!("redact: {}", redact_op.redacted_rev_id),
         AssetEntryOp::Other => "other".to_string(),
-    };
-    output.push(format!("Operation: {}", op_str));
+    }
+}
+
+fn format_created_by(created_by: &crate::api::types::asset::AssetCreatedBy) -> String {
+    use crate::api::types::asset::AssetCreatedBy;
+    match created_by {
+        AssetCreatedBy::User(u) => u.username.clone(),
+        AssetCreatedBy::Redacted => "[redacted]".to_string(),
+        AssetCreatedBy::Other => "?".to_string(),
+    }
+}
+
+fn mk_revision_header(revision: &crate::api::types::asset::AssetRevision) -> String {
+    let mut output = vec![format!("Revision ID: {}", revision.asset.rev_id)];
+    output.push(format!("Operation: {}", format_revision_op(&revision.op)));
 
     // Asset info
     output.push("\nAsset info:".to_string());
@@ -9161,108 +9260,6 @@ fn mk_revision_header(revision: &crate::api::types::asset::AssetRevision) -> Str
         }
     }
     output.join("\n")
-}
-
-async fn print_revision(
-    io: &Io,
-    asset_blob_cache: Arc<AssetBlobCache>,
-    api_client: &HaiClient,
-    asset_name: &str,
-    show_line_numbers: bool,
-    revision: &crate::api::types::asset::AssetRevision,
-    session: &mut SessionState,
-) -> Option<HistoryEntry> {
-    let mut revision_header = mk_revision_header(revision);
-    let md_contents = if let Some(crate::api::types::asset::AssetMetadataInfo {
-        url: Some(metadata_url),
-        ..
-    }) = revision.metadata.as_ref()
-    {
-        match asset_reader::download_with_new_client(metadata_url).await {
-            Ok(md_contents_bin) => {
-                let md_contents = std::str::from_utf8(&md_contents_bin).expect("invalid metadata");
-                let md_json: serde_json::Value = serde_json::from_str(md_contents)
-                    .unwrap_or_else(|_| serde_json::json!(md_contents));
-                let md_formatted = serde_json::to_string_pretty(&md_json).expect("json format");
-                revision_header = format!("{}\n\nMetadata: {}", revision_header, md_formatted);
-                Some(md_contents_bin)
-            }
-            Err(e) => {
-                errorln!(io, "failed to fetch metadata: {}", e);
-                return None;
-            }
-        }
-    } else {
-        None
-    };
-    outln!(io, "{}\n", revision_header);
-    if let Some(data_url) = revision.asset.url.as_ref() {
-        match asset_reader::download_with_new_client(data_url).await {
-            Ok(contents_bin) => {
-                let decrypted_asset_contents =
-                    match asset_crypt::maybe_decrypt_asset_contents_with_latest_md_fallback(
-                        io,
-                        asset_blob_cache.clone(),
-                        session.asset_keyring.clone(),
-                        api_client,
-                        session
-                            .account
-                            .as_ref()
-                            .map(|a| KeyRecipient::User(a.username.clone()))
-                            .as_ref(),
-                        asset_name,
-                        &contents_bin,
-                        md_contents.as_deref(),
-                        // Since we're printing a revision, we may need to use
-                        // the latest metadata to correctly decrypt, especially
-                        // if this is a log asset.
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(decrypted_asset_contents) => decrypted_asset_contents,
-                        Err(e) => {
-                            errorln!(io, "failed to decrypt asset contents: {}", e);
-                            return None;
-                        }
-                    };
-                match std::str::from_utf8(&decrypted_asset_contents) {
-                    Ok(contents) => {
-                        let was_recording = io.record_off();
-                        if show_line_numbers {
-                            outln!(io, "{}", add_line_numbers(contents));
-                        } else {
-                            outln!(io, "{}", contents);
-                        }
-                        outln!(io);
-                        io.record_set(was_recording);
-                        let contents_with_delimiters = add_content_delimiters(
-                            "REVISION",
-                            contents,
-                            asset_name,
-                            Some(&format!("rev_id={}", revision.asset.rev_id)),
-                            show_line_numbers,
-                        );
-                        Some(HistoryEntry::UserText(contents_with_delimiters))
-                    }
-                    Err(_) => {
-                        let was_recording = io.record_off();
-                        let msg = format!("[binary data: {} bytes]", contents_bin.len());
-                        outln!(io, "{}", msg);
-                        outln!(io);
-                        io.record_set(was_recording);
-                        Some(HistoryEntry::UserText(msg.clone()))
-                    }
-                }
-            }
-            Err(e) => {
-                errorln!(io, "failed to fetch asset data: {}", e);
-                return None;
-            }
-        }
-    } else {
-        None
-    }
 }
 
 fn format_asset_acl(asset: &crate::api::types::asset::AssetInfo, prefix: Option<&str>) -> String {

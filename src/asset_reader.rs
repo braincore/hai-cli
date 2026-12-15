@@ -446,6 +446,20 @@ pub enum GetRevisionError {
     DataFetchFailed(DataFetchFailure),
 }
 
+impl From<GetRevisionError> for GetAssetError {
+    fn from(e: GetRevisionError) -> Self {
+        match e {
+            GetRevisionError::BadEntryRef
+            | GetRevisionError::BadRevId
+            | GetRevisionError::Deleted => GetAssetError::BadName,
+            GetRevisionError::NoPermission | GetRevisionError::AccessDenied => {
+                GetAssetError::AccessDenied
+            }
+            GetRevisionError::DataFetchFailed(f) => GetAssetError::DataFetchFailed(f),
+        }
+    }
+}
+
 /// Fetches the asset data and metadata for a specific revision.
 ///
 /// # Arguments
@@ -1003,6 +1017,8 @@ pub async fn prepare_assets_from_names_as_temp_files(
     let mut assets_to_download: Vec<AssetEntry> = Vec::new();
     let mut asset_fetch_failures = Vec::new();
     let mut access_denied = Vec::new();
+    // (asset ref, asset name, revision)
+    let mut revisions_to_download: Vec<(String, String, AssetRevision)> = Vec::new();
 
     for asset_ref in asset_names_or_globs {
         if is_glob_pattern(asset_ref) {
@@ -1048,6 +1064,19 @@ pub async fn prepare_assets_from_names_as_temp_files(
                     }
                 }
             }
+        } else if let (asset_name, Some(rev_id)) = asset_helper::split_asset_rev(asset_ref) {
+            // Specific revision of an asset
+            if seen_assets.insert(asset_ref.clone()) {
+                match get_asset_revision(api_client, asset_name, Some(rev_id), access).await {
+                    Ok(revision) => revisions_to_download.push((
+                        asset_ref.clone(),
+                        asset_name.to_string(),
+                        revision,
+                    )),
+                    Err(GetRevisionError::AccessDenied) => access_denied.push(asset_ref.clone()),
+                    Err(e) => asset_fetch_failures.push((asset_ref.clone(), e.into())),
+                }
+            }
         } else if seen_assets.insert(asset_ref.clone()) {
             // Regular asset (non-glob)
             if skip_download.contains(asset_ref) {
@@ -1081,6 +1110,29 @@ pub async fn prepare_assets_from_names_as_temp_files(
                 }
             }
         }
+    }
+
+    // Download specific revisions. Each is its own sync source since a sync
+    // source is pinned to a single asset.
+    for (asset_ref, asset_name, revision) in revisions_to_download {
+        let rev_sync_res = crate::asset_sync::sync_down_entries(
+            io,
+            asset_blob_cache.clone(),
+            asset_keyring.clone(),
+            api_client,
+            recipient.clone(),
+            crate::asset_sync::AssetSyncSource::AssetRevision((asset_name, vec![revision])),
+            None,
+            None,
+            false,
+        )
+        .await;
+        let temp_file = rev_sync_res
+            .into_iter()
+            .next()
+            .and_then(|(_, data_temp_file, _)| data_temp_file)
+            .ok_or(GetAssetError::DataFetchFailed(DataFetchFailure::Unexpected));
+        asset_final_map.insert(asset_ref, temp_file);
     }
 
     // Download/create files in parallel
@@ -1121,7 +1173,47 @@ pub async fn prepare_assets_from_names_as_temp_files(
     })
 }
 
-/// Prepares @assets in shell commands and handles redirections.
+/// Parses the asset-ref capture following `@@` in a shell command.
+///
+/// The way to determine the end of the asset-ref is to check each successive
+/// char to see if it's plausibly a part of the asset-ref. Naive approaches
+/// such as whitespace fail (e.g. `wx -l @@name;`)
+///
+/// If a rev-id follows the asset-name, then a more limited b64 character set
+/// is used. Also, no globs.
+///
+/// Returns `(matched_text, asset_ref, rev_id)`.
+fn parse_cmd_asset_ref(
+    raw: &str,
+    full_match: &str,
+    account: &Option<crate::db::Account>,
+    glob_ok: bool,
+) -> Option<(String, String, Option<String>)> {
+    if let Some((raw_name, raw_rev)) = raw.split_once('@') {
+        let rev: String = raw_rev
+            .chars()
+            .take_while(|c| asset_helper::is_rev_id_char(*c))
+            .collect();
+        let expanded = asset_helper::expand_asset_name(raw_name, account);
+        if !rev.is_empty()
+            && asset_helper::trim_to_likely_valid_asset_name(&expanded, true, false)
+                == Some(expanded.as_str())
+        {
+            let matched = format!("@@{}@{}", raw_name, rev);
+            let asset_ref = asset_helper::join_asset_rev(&expanded, Some(&rev));
+            return Some((matched, asset_ref, Some(rev)));
+        }
+    }
+    let expanded = asset_helper::expand_asset_name(raw, account);
+    let asset_name = asset_helper::trim_to_likely_valid_asset_name(&expanded, true, glob_ok)?;
+    Some((
+        full_match.to_string(),
+        asset_helper::expand_asset_name(asset_name, account),
+        None,
+    ))
+}
+
+/// Prepares @@assets in shell commands and handles redirections.
 ///
 /// This function:
 /// 1. Identifies all @asset references in the command (including glob patterns)
@@ -1139,7 +1231,7 @@ pub async fn prepare_assets_from_names_as_temp_files(
 ///
 /// Returns:
 /// * A tuple containing:
-///   - The modified command with @assets replaced by file paths
+///   - The modified command with @@assets replaced by file paths
 ///   - A map of asset names to their temporary files and paths
 ///   - A set of asset names that are used as outputs (via > or >>)
 pub async fn prepare_assets_from_cmd_as_temp_files(
@@ -1166,12 +1258,16 @@ pub async fn prepare_assets_from_cmd_as_temp_files(
 
     // First identify output assets and append assets
     for cap in output_regex.captures_iter(cmd) {
-        let expanded = asset_helper::expand_asset_name(&cap[1], account);
-        let Some(asset_name) = asset_helper::trim_to_likely_valid_asset_name(&expanded, true, true)
+        let Some((_, output_asset, rev_id)) = parse_cmd_asset_ref(&cap[1], &cap[0], account, true)
         else {
             continue;
         };
-        let output_asset = asset_helper::expand_asset_name(asset_name, account);
+        if rev_id.is_some() {
+            return Err(format!(
+                "Cannot redirect output to an asset revision: @@{}",
+                output_asset
+            ));
+        }
         if is_glob_pattern(&output_asset) {
             return Err(format!(
                 "Glob patterns are not allowed in output redirections: @{}",
@@ -1182,12 +1278,16 @@ pub async fn prepare_assets_from_cmd_as_temp_files(
     }
 
     for cap in append_regex.captures_iter(cmd) {
-        let expanded = asset_helper::expand_asset_name(&cap[1], account);
-        let Some(asset_name) = asset_helper::trim_to_likely_valid_asset_name(&expanded, true, true)
+        let Some((_, append_asset, rev_id)) = parse_cmd_asset_ref(&cap[1], &cap[0], account, true)
         else {
             continue;
         };
-        let append_asset = asset_helper::expand_asset_name(asset_name, account);
+        if rev_id.is_some() {
+            return Err(format!(
+                "Cannot append to an asset revision: @@{}",
+                append_asset
+            ));
+        }
         if is_glob_pattern(&append_asset) {
             return Err(format!(
                 "Glob patterns are not allowed in append redirections: @{}",
@@ -1206,10 +1306,8 @@ pub async fn prepare_assets_from_cmd_as_temp_files(
         asset_regex
             .captures_iter(&cmd_without_outputs)
             .filter_map(|cap| {
-                let expanded = asset_helper::expand_asset_name(&cap[1], account);
-                let asset_name =
-                    asset_helper::trim_to_likely_valid_asset_name(&expanded, true, true)?;
-                Some(asset_helper::expand_asset_name(asset_name, account))
+                parse_cmd_asset_ref(&cap[1], &cap[0], account, true)
+                    .map(|(_, asset_ref, _)| asset_ref)
             })
             .collect()
     };
@@ -1219,20 +1317,19 @@ pub async fn prepare_assets_from_cmd_as_temp_files(
     let mut seen_refs: HashSet<String> = HashSet::new();
 
     for cap in asset_regex.captures_iter(cmd) {
-        let full_match = cap[0].to_string();
-        let expanded = asset_helper::expand_asset_name(&cap[1], account);
-        let Some(asset_path) = asset_helper::trim_to_likely_valid_asset_name(&expanded, true, true)
+        let Some((full_match, asset_path, rev_id)) =
+            parse_cmd_asset_ref(&cap[1], &cap[0], account, true)
         else {
             continue;
         };
-        let is_glob = is_glob_pattern(&asset_path);
+        let is_glob = rev_id.is_none() && is_glob_pattern(&asset_path);
 
-        if !seen_refs.contains(asset_path) {
-            seen_refs.insert(asset_path.to_string());
-            asset_refs.push(asset_path.to_string());
+        if !seen_refs.contains(&asset_path) {
+            seen_refs.insert(asset_path.clone());
+            asset_refs.push(asset_path.clone());
         }
 
-        replacements.push((full_match, asset_path.to_string(), is_glob));
+        replacements.push((full_match, asset_path, is_glob));
     }
 
     // Output-only assets that need temp files created (but not downloaded)
@@ -1377,7 +1474,8 @@ pub fn create_empty_temp_file(
 pub struct AssetFetchResult {
     pub data: Vec<u8>,
     pub metadata: Option<Vec<u8>>,
-    pub asset_entry: AssetEntry,
+    /// Info for the fetched revision (latest unless a rev was requested).
+    pub asset: crate::api::types::asset::AssetInfo,
 }
 
 pub type AssetExtendedFetchMap = HashMap<String, Result<AssetFetchResult, GetAssetError>>;
@@ -1433,6 +1531,7 @@ pub async fn fetch_assets_from_names_in_memory_extended(
     let mut access_denied = Vec::new();
 
     let mut asset_fetch_failures = Vec::new();
+    let mut revision_results: Vec<(String, AssetFetchResult)> = Vec::new();
     for asset_ref in asset_names_or_globs {
         if is_glob_pattern(asset_ref) {
             // Skip if we've already expanded this glob
@@ -1485,6 +1584,43 @@ pub async fn fetch_assets_from_names_in_memory_extended(
                     }
                 }
             }
+        } else if let (asset_name, Some(rev_id)) = asset_helper::split_asset_rev(asset_ref) {
+            // Specific revision of an asset
+            if seen_assets.insert(asset_ref.clone()) {
+                match get_asset_and_metadata_revision(
+                    asset_blob_cache.clone(),
+                    api_client,
+                    asset_name,
+                    Some(rev_id),
+                    !download_metadata,
+                    access,
+                )
+                .await
+                {
+                    Ok((_, _, revision)) if revision.redacted => {
+                        skipped_content_restrictions.push(asset_ref.clone());
+                    }
+                    Ok((_, _, revision)) if matches!(revision.asset.kind, AssetKind::Folder) => {
+                        skipped_folders.push(asset_ref.clone());
+                    }
+                    Ok((Some(data), metadata, revision)) => {
+                        revision_results.push((
+                            asset_ref.clone(),
+                            AssetFetchResult {
+                                data,
+                                metadata,
+                                asset: revision.asset,
+                            },
+                        ));
+                    }
+                    Ok((None, _, _)) => asset_fetch_failures.push((
+                        asset_ref.clone(),
+                        GetAssetError::DataFetchFailed(DataFetchFailure::Unexpected),
+                    )),
+                    Err(GetRevisionError::AccessDenied) => access_denied.push(asset_ref.clone()),
+                    Err(e) => asset_fetch_failures.push((asset_ref.clone(), e.into())),
+                }
+            }
         } else if seen_assets.insert(asset_ref.clone()) {
             // Regular asset (non-glob)
             match get_asset_entry_checked(api_client, asset_ref, false, access, false).await {
@@ -1520,7 +1656,7 @@ pub async fn fetch_assets_from_names_in_memory_extended(
                 .map(|r| AssetFetchResult {
                     data: r.data,
                     metadata: r.metadata,
-                    asset_entry: r.asset_entry,
+                    asset: r.asset_entry.asset,
                 })
                 .map_err(|dl_err| match dl_err {
                     DownloadAssetError::FsFailed => {
@@ -1534,6 +1670,9 @@ pub async fn fetch_assets_from_names_in_memory_extended(
                     }
                 }),
         );
+    }
+    for (asset_ref, res) in revision_results {
+        asset_final_map.insert(asset_ref, Ok(res));
     }
     for (asset_ref, e) in asset_fetch_failures {
         asset_final_map.insert(asset_ref, Err(e));

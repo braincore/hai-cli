@@ -704,10 +704,10 @@ pub struct AssetPatchCmd {
 pub struct AssetRevisionsCmd {
     /// Name of the asset
     pub asset_name: String,
-    /// Number of revisions to show
+    /// Max number of revisions to show (default: 10)
     pub count: Option<u32>,
-    /// Whether to include line numbers
-    pub show_line_numbers: bool,
+    /// Show a detailed table
+    pub full: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1712,7 +1712,7 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
             asset_name: r.take(0),
         }),
         "asset-revisions" => Cmd::AssetRevisions(AssetRevisionsCmd {
-            show_line_numbers: r.opts.bool("n"),
+            full: r.opts.bool("full"),
             count: r.num(1)?,
             asset_name: r.take(0),
         }),

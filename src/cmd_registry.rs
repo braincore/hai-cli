@@ -828,7 +828,8 @@ building the search block.";
 pub const EXEC_ASSET_NOTE: &str = "\
 `@@name` may be used anywhere a file path is expected; the referenced asset is
 downloaded transparently. A shell redirect to `@@name` (`> @@name`) uploads the
-output to that asset, making /asset-import and /asset-export unnecessary.";
+output to that asset, making /asset-import and /asset-export unnecessary.
+`@@name@<rev-id>` refers to a specific revision (read-only).";
 
 pub const ASSET_NAMING: &str = "\
 Asset names beginning with `/<username>` are public assets readable by anyone.
@@ -884,7 +885,7 @@ For example:
 - hai:/s/<u1>+<u2>/a/b/c (shared asset)
 - hai:a/b/c (private asset)
 - hai::<entry_id> (asset by ID)
-- hai:a/b@/hai/app/ab (open a/b with app /hai/app/ab)";
+- hai:a/b/c?app=/hai/app/ab (open a/b/c with app /hai/app/ab)";
 
 pub const OPTION_SYNTAX: &str = "\
 Option syntax:
@@ -1618,7 +1619,7 @@ add it to the toolbox.
                 AssetName { glob_ok: false },
                 Repeated { at_least: 1 },
             )]),
-            Doc::new("Load assets into the conversation").more("Supports text files, PNG/JPG images, and PDFs"),
+            Doc::new("Load assets into the conversation").more("Supports text files, PNG/JPG images, and PDFs. Use <name>@<rev-id> for a specific revision"),
         )
         .alias(&["read"])
         .with_opts(&[OPT_N, OPT_HQ, OPT_READER_VIEW])
@@ -1652,7 +1653,7 @@ add it to the toolbox.
                 AssetName { glob_ok: false },
                 Repeated { at_least: 1 },
             )]),
-            Doc::new("Load assets into the conversation and print them").more("Supports text files, PNG/JPG images, and PDFs"),
+            Doc::new("Load assets into the conversation and print them").more("Supports text files, PNG/JPG images, and PDFs. Use <name>@<rev-id> for a specific revision"),
         )
         .alias(&["cat"])
         .with_opts(&[OPT_N, OPT_HQ, OPT_READER_VIEW])
@@ -1688,10 +1689,11 @@ add it to the toolbox.
                 arg("name", AssetName { glob_ok: false }, Required),
                 arg("count", Number, Optional),
             ]),
-            Doc::new("List revisions of an asset")
-                .user("Without <count>, revisions are listed one at a time, waiting for input"),
+            Doc::new("List revisions of an asset (newest first)").more(
+                "Shows revision metadata only. View contents with `/asset-cat <name>@<rev-id>`",
+            ),
         )
-        .with_opts(&[OPT_N])
+        .with_opts(&[flag("full", "Show a detailed table with sizes, hashes, and metadata")])
         .with_traits(Traits::NONE.assets_ro()),
     ),
     Entry::Cmd(
