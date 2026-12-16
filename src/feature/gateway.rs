@@ -916,6 +916,19 @@ pub async fn launch_gateway(
             lifetime: PermLifetime::Default,
         },
     ];
+    // Special case hai-app which is a pseudo app.
+    // App prefix expected to be empty.
+    let default_perms = if service_name == "/hai/app/hai-app" {
+        default_perms
+            .into_iter()
+            .chain([PermCtx {
+                perm: Perm::Everything,
+                lifetime: PermLifetime::Default,
+            }])
+            .collect()
+    } else {
+        default_perms
+    };
 
     let perms_nolock = if let Some(username) = username {
         let mut loaded_perms =
