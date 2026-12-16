@@ -595,7 +595,7 @@ pub trait Output: Send {
     /// Leveled message. Backend owns label, color, routing, line termination.
     fn push_alert(&mut self, level: NoticeLevel, msg: &str) {
         // Default: plain "label: msg" to the conventional stream.
-        let line = format!("{} {}\n", level.label(), msg);
+        let line = format!("{}: {}\n", level.label(), msg);
         if level.is_err_stream() {
             self.push_err(&line);
         } else {
@@ -1283,6 +1283,7 @@ impl Out {
                 Rec::Out(t) | Rec::Err(t) => s.push_str(t),
                 Rec::Alert { level, text } => {
                     s.push_str(level.label());
+                    s.push(':');
                     s.push(' ');
                     s.push_str(text);
                     s.push('\n');
@@ -1352,7 +1353,7 @@ pub enum NoticeLevel {
 }
 
 impl NoticeLevel {
-    /// The conventional label prefix ("warn:", "error:", ...).
+    /// The conventional label prefix
     pub fn label(self) -> &'static str {
         match self {
             NoticeLevel::Danger => "error",
