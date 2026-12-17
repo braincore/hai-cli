@@ -2645,6 +2645,7 @@ pub fn model_default_agentic(model: &AiModel) -> bool {
             | GoogleModel::Gemini4Hydrogen(_),
         ) => true,
         AiModel::DeepSeek(DeepSeekModel::DeepSeekV41Flash(_)) => true,
+        AiModel::Xai(XaiModel::Grok47) => true,
         _ => false,
     }
 }
