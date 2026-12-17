@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::api::client::HaiClient;
+use crate::feature::model_pricing;
 use crate::{asset_helper, cmd_registry, config, db::Account};
 
 pub fn complete(
@@ -158,8 +159,7 @@ pub fn complete(
                     completions
                 }
                 cmd_registry::ArgKind::ModelName => {
-                    let mut completions =
-                        simple_completer(&prefix, config::AUTOCOMPLETE_AI_MODEL_SUGGESTIONS);
+                    let mut completions = model_name_completer(&prefix);
                     realign_suggestions(&mut completions, pos - prefix.len());
                     completions
                 }
@@ -273,7 +273,65 @@ fn simple_completer(prefix: &str, options: &[&str]) -> Vec<Suggestion> {
     completions
 }
 
-/// Assumes `line` is a partial path
+/// Wraps `simple_completer` to add descriptions to AI model suggestions.
+fn model_name_completer(prefix: &str) -> Vec<Suggestion> {
+    let mut completions = simple_completer(prefix, config::AUTOCOMPLETE_AI_MODEL_SUGGESTIONS);
+    for suggestion in &mut completions {
+        suggestion.description = ai_model_suggestion_description(&suggestion.value);
+    }
+    completions
+}
+
+fn ai_model_provider_name(ai_model: &config::AiModel) -> &'static str {
+    use config::AiModel;
+    match ai_model {
+        AiModel::Anthropic(_) => "Anthropic",
+        AiModel::DeepSeek(_) => "DeepSeek",
+        AiModel::Google(_) => "Google",
+        AiModel::LlamaCpp(_) => "llama.cpp",
+        AiModel::Ollama(_) => "Ollama",
+        AiModel::OpenAi(_) => "OpenAI",
+        AiModel::Void(_) => "Void",
+        AiModel::Xai(_) => "xAI",
+    }
+}
+
+fn ai_model_suggestion_description(suggestion: &str) -> Option<String> {
+    // Provider prefixes and llamacpp have no specific model to describe.
+    match suggestion {
+        "openai/" => return Some("OpenAI - any model ID".to_string()),
+        "anthropic/" => return Some("Anthropic - any model ID".to_string()),
+        "google/" => return Some("Google - any model ID".to_string()),
+        "deepseek/" => return Some("DeepSeek - any model ID".to_string()),
+        "xai/" => return Some("xAI - any model ID".to_string()),
+        "ollama/" => return Some("Ollama - any local model".to_string()),
+        "llamacpp" => return Some("llama.cpp server".to_string()),
+        _ => {}
+    }
+    let ai_model = config::ai_model_from_string(suggestion)?;
+    let vendor = ai_model_provider_name(&ai_model);
+    let name = config::get_ai_model_display_name(&ai_model);
+    Some(match model_pricing::get_ai_model_pricing(&ai_model) {
+        Some(pricing) => format!(
+            "{} / {} - {} - {}",
+            compact_dollars(pricing.standard.input),
+            compact_dollars(pricing.standard.output),
+            vendor,
+            name
+        ),
+        None => format!("{} - {}", vendor, name),
+    })
+}
+
+/// Formats mills as dollars without cents for whole-dollars.
+fn compact_dollars(mills: u32) -> String {
+    if mills % 1000 == 0 {
+        format!("${}", mills / 1000)
+    } else {
+        model_pricing::mills_to_dollars(mills)
+    }
+}
+
 fn file_completer(path_prefix: &str, dir_only: bool) -> Vec<Suggestion> {
     let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let expanded_path_line = shellexpand::full(path_prefix).unwrap().into_owned();
