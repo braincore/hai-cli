@@ -151,6 +151,15 @@ pub fn ai_model_from_string(ai_model: &str) -> Option<AiModel> {
         "flash" | "flash38" | "geminiflash" | "gemini38flash" => Some(AiModel::Google(
             GoogleModel::Gemini38Flash(parse_gemini_opts(opts)),
         )),
+        "carbon" | "gemini4carbon" | "g4carbon" => Some(AiModel::Google(
+            GoogleModel::Gemini4Carbon(parse_gemini_opts(opts)),
+        )),
+        "neon" | "gemini4neon" | "g4neon" => Some(AiModel::Google(GoogleModel::Gemini4Neon(
+            parse_gemini_opts(opts),
+        ))),
+        "hydrogen" | "gemini4hydrogen" | "g4hydrogen" => Some(AiModel::Google(
+            GoogleModel::Gemini4Hydrogen(parse_gemini_opts(opts)),
+        )),
         "gemini15pro" => Some(AiModel::Google(GoogleModel::Gemini15Pro)),
         "gemini25pro" => Some(AiModel::Google(GoogleModel::Gemini25Pro)),
         "gemini3pro" => Some(AiModel::Google(GoogleModel::Gemini3Pro(parse_gemini_opts(
@@ -202,27 +211,39 @@ pub fn ai_model_from_string(ai_model: &str) -> Option<AiModel> {
         "gpt55" | "g55" => Some(AiModel::OpenAi(OpenAiModel::Gpt55(parse_gpt5_opts(
             opts, false,
         )))),
-        "gpt56luna" | "g56luna" | "luna" => Some(AiModel::OpenAi(OpenAiModel::Gpt56Luna(
+        "gpt56luna" | "luna56" => Some(AiModel::OpenAi(OpenAiModel::Gpt56Luna(parse_gpt5_opts(
+            opts, false,
+        )))),
+        "gpt56terra" | "terra56" => Some(AiModel::OpenAi(OpenAiModel::Gpt56Terra(
             parse_gpt5_opts(opts, false),
         ))),
-        "gpt" | "gpt56" | "g56" | "gpt56terra" | "g56terra" | "terra" => Some(AiModel::OpenAi(
-            OpenAiModel::Gpt56Terra(parse_gpt5_opts(opts, false)),
-        )),
-        "gpt56sol" | "g56sol" => Some(AiModel::OpenAi(OpenAiModel::Gpt56Sol(parse_gpt5_opts(
+        "gpt56sol" | "sol56" => Some(AiModel::OpenAi(OpenAiModel::Gpt56Sol(parse_gpt5_opts(
             opts, false,
         )))),
-        "gpt6sol" | "g6sol" => Some(AiModel::OpenAi(OpenAiModel::Gpt6Sol(parse_gpt5_opts(
+        "gpt6sol" | "sol6" => Some(AiModel::OpenAi(OpenAiModel::Gpt6Sol(parse_gpt5_opts(
             opts, false,
         )))),
-        "gpt6luna" | "g6luna" => Some(AiModel::OpenAi(OpenAiModel::Gpt6Luna(parse_gpt5_opts(
-            opts, false,
-        )))),
-        "gpt61sol" | "g61sol" | "sol" => Some(AiModel::OpenAi(OpenAiModel::Gpt61Sol(
+        "gpt6luna" | "luna6" | "luna" => Some(AiModel::OpenAi(OpenAiModel::Gpt6Luna(
             parse_gpt5_opts(opts, false),
         ))),
-        "gpt6" | "g6" | "gpt6astra" | "g6astra" | "astra" => Some(AiModel::OpenAi(
-            OpenAiModel::Gpt6Astra(parse_gpt5_opts(opts, false)),
-        )),
+        "gpt6astra" | "astra6" => Some(AiModel::OpenAi(OpenAiModel::Gpt6Astra(parse_gpt5_opts(
+            opts, false,
+        )))),
+        "gpt61sol" | "sol61" => Some(AiModel::OpenAi(OpenAiModel::Gpt61Sol(parse_gpt5_opts(
+            opts, false,
+        )))),
+        "gpt61terra" | "terra61" | "terra" => Some(AiModel::OpenAi(OpenAiModel::Gpt61Terra(
+            parse_gpt5_opts(opts, false),
+        ))),
+        "gpt62sol" | "sol62" | "sol" => Some(AiModel::OpenAi(OpenAiModel::Gpt62Sol(
+            parse_gpt5_opts(opts, false),
+        ))),
+        "gpt62astra" | "astra62" => Some(AiModel::OpenAi(OpenAiModel::Gpt62Astra(
+            parse_gpt5_opts(opts, false),
+        ))),
+        "gpt63astra" | "astra63" | "astra" => Some(AiModel::OpenAi(OpenAiModel::Gpt63Astra(
+            parse_gpt5_opts(opts, false),
+        ))),
         "gpt4o" | "4o" => Some(AiModel::OpenAi(OpenAiModel::Gpt4o)),
         "gpt4omini" | "4omini" | "4om" => Some(AiModel::OpenAi(OpenAiModel::Gpt4oMini)),
         "gptoss" | "oss" => Some(AiModel::Ollama(OllamaModel::GptOss20b)),
@@ -231,7 +252,8 @@ pub fn ai_model_from_string(ai_model: &str) -> Option<AiModel> {
         "grok3mini" | "grok3m" => Some(AiModel::Xai(XaiModel::Grok3Mini)),
         "grok3minifast" | "grok3mf" => Some(AiModel::Xai(XaiModel::Grok3MiniFast)),
         "grok4" => Some(AiModel::Xai(XaiModel::Grok4)),
-        "grok" | "grok46" => Some(AiModel::Xai(XaiModel::Grok46)),
+        "grok46" => Some(AiModel::Xai(XaiModel::Grok46)),
+        "grok" | "grok47" => Some(AiModel::Xai(XaiModel::Grok47)),
         "o1" => Some(AiModel::OpenAi(OpenAiModel::O1)),
         "o1mini" | "o1m" => Some(AiModel::OpenAi(OpenAiModel::O1Mini)),
         "o3" => Some(AiModel::OpenAi(OpenAiModel::O3)),
@@ -405,6 +427,10 @@ pub static AUTOCOMPLETE_AI_MODEL_SUGGESTIONS: &[&str] = &[
     "gpt-6-sol",
     "gpt-6-luna",
     "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "gpt-4o",
     "gpt-4o-mini",
     "gpt-oss",
@@ -439,6 +465,9 @@ pub static AUTOCOMPLETE_AI_MODEL_SUGGESTIONS: &[&str] = &[
     "llama32",
     "llama32-vision",
     "flash",
+    "carbon",
+    "neon",
+    "hydrogen",
     "flash15",
     "flash20",
     "flash25",
@@ -848,6 +877,18 @@ pub fn ai_model_to_string(ai_model: &AiModel) -> String {
                 let base = "gemini-3.8-flash".to_string();
                 append_gemini_opts(base, opts)
             }
+            GoogleModel::Gemini4Carbon(opts) => {
+                let base = "gemini-4-carbon".to_string();
+                append_gemini_opts(base, opts)
+            }
+            GoogleModel::Gemini4Neon(opts) => {
+                let base = "gemini-4-neon".to_string();
+                append_gemini_opts(base, opts)
+            }
+            GoogleModel::Gemini4Hydrogen(opts) => {
+                let base = "gemini-4-hydrogen".to_string();
+                append_gemini_opts(base, opts)
+            }
             GoogleModel::Other(name) => format!("google/{}", name),
         },
 
@@ -940,6 +981,22 @@ pub fn ai_model_to_string(ai_model: &AiModel) -> String {
                 let base = "gpt-6.1-sol".to_string();
                 append_gpt5_opts(base, opts)
             }
+            OpenAiModel::Gpt61Terra(opts) => {
+                let base = "gpt-6.1-terra".to_string();
+                append_gpt5_opts(base, opts)
+            }
+            OpenAiModel::Gpt62Sol(opts) => {
+                let base = "gpt-6.2-sol".to_string();
+                append_gpt5_opts(base, opts)
+            }
+            OpenAiModel::Gpt62Astra(opts) => {
+                let base = "gpt-6.2-astra".to_string();
+                append_gpt5_opts(base, opts)
+            }
+            OpenAiModel::Gpt63Astra(opts) => {
+                let base = "gpt-6.3-astra".to_string();
+                append_gpt5_opts(base, opts)
+            }
             OpenAiModel::Gpt4o => "gpt-4o".to_string(),
             OpenAiModel::Gpt4oMini => "gpt-4o-mini".to_string(),
             OpenAiModel::O1 => "o1".to_string(),
@@ -958,6 +1015,7 @@ pub fn ai_model_to_string(ai_model: &AiModel) -> String {
             XaiModel::Grok3MiniFast => "grok-3-mini-fast".to_string(),
             XaiModel::Grok4 => "grok-4".to_string(),
             XaiModel::Grok46 => "grok-4.6".to_string(),
+            XaiModel::Grok47 => "grok-4.7".to_string(),
             XaiModel::Other(name) => format!("xai/{}", name),
         },
 
@@ -1077,7 +1135,7 @@ pub fn read_config_as_string_create_if_missing(
             // set in a remote config.
             let default_config = r#"
 # The default AI model to use.
-#default_ai_model = "gpt-6.1-sol"
+#default_ai_model = "gpt-6.2-sol"
 
 # The default AI model in incognito mode.
 #default_incognito_ai_model = "gpt-oss:20b"
@@ -1640,6 +1698,9 @@ pub enum GoogleModel {
     Gemini36Flash(GeminiOptions),
     Gemini37Flash(GeminiOptions),
     Gemini38Flash(GeminiOptions),
+    Gemini4Carbon(GeminiOptions),
+    Gemini4Neon(GeminiOptions),
+    Gemini4Hydrogen(GeminiOptions),
     Other(String),
 }
 
@@ -1662,6 +1723,7 @@ impl GoogleModel {
             Gemini36Flash(_) => (3, 6),
             Gemini37Flash(_) => (3, 7),
             Gemini38Flash(_) => (3, 8),
+            Gemini4Carbon(_) | Gemini4Neon(_) | Gemini4Hydrogen(_) => (4, 0),
             Other(s) => return guess_version(s),
         };
         Some(ModelVersion::new(v.0, v.1))
@@ -1678,7 +1740,10 @@ impl GoogleModel {
             | Gemini35FlashLite(opts)
             | Gemini36Flash(opts)
             | Gemini37Flash(opts)
-            | Gemini38Flash(opts) => Some(opts),
+            | Gemini38Flash(opts)
+            | Gemini4Carbon(opts)
+            | Gemini4Neon(opts)
+            | Gemini4Hydrogen(opts) => Some(opts),
             Gemini15Flash | Gemini15Flash8B | Gemini15Pro | Gemini20Flash | Gemini25Flash
             | Gemini25Pro | Other(_) => None,
         }
@@ -1748,6 +1813,10 @@ pub enum OpenAiModel {
     Gpt6Sol(Gpt5Options),
     Gpt6Luna(Gpt5Options),
     Gpt61Sol(Gpt5Options),
+    Gpt61Terra(Gpt5Options),
+    Gpt62Sol(Gpt5Options),
+    Gpt62Astra(Gpt5Options),
+    Gpt63Astra(Gpt5Options),
     Gpt4o,
     Gpt4oMini,
     O1,
@@ -1773,7 +1842,9 @@ impl OpenAiModel {
             Gpt55(_) => (5, 5),
             Gpt56Sol(_) | Gpt56Terra(_) | Gpt56Luna(_) => (5, 6),
             Gpt6Astra(_) | Gpt6Sol(_) | Gpt6Luna(_) => (6, 0),
-            Gpt61Sol(_) => (6, 1),
+            Gpt61Sol(_) | Gpt61Terra(_) => (6, 1),
+            Gpt62Sol(_) | Gpt62Astra(_) => (6, 2),
+            Gpt63Astra(_) => (6, 3),
             O1 | O1Mini | O3 | O3Mini | O4Mini => return None,
             Other(s) => return guess_version(s),
         };
@@ -1786,7 +1857,8 @@ impl OpenAiModel {
             Gpt5(opts) | Gpt5Mini(opts) | Gpt5Nano(opts) | Gpt51(opts) | Gpt52(opts)
             | Gpt54(opts) | Gpt54Mini(opts) | Gpt54Nano(opts) | Gpt55(opts) | Gpt56Sol(opts)
             | Gpt56Terra(opts) | Gpt56Luna(opts) | Gpt6Astra(opts) | Gpt6Sol(opts)
-            | Gpt6Luna(opts) | Gpt61Sol(opts) => Some(opts),
+            | Gpt6Luna(opts) | Gpt61Sol(opts) | Gpt61Terra(opts) | Gpt62Sol(opts)
+            | Gpt62Astra(opts) | Gpt63Astra(opts) => Some(opts),
             Gpt5Chat | Gpt51Chat | Gpt52Chat | Gpt53Chat | ChatGpt4o | Gpt4o | Gpt4oMini
             | Gpt41 | Gpt41Mini | Gpt41Nano | O1 | O1Mini | O3 | O3Mini | O4Mini | Other(_) => None,
         }
@@ -1801,6 +1873,7 @@ pub enum XaiModel {
     Grok3MiniFast,
     Grok4,
     Grok46,
+    Grok47,
     Other(String),
 }
 
@@ -1814,6 +1887,7 @@ impl XaiModel {
             Grok3MiniFast => (3, 0),
             Grok4 => (4, 0),
             Grok46 => (4, 6),
+            Grok47 => (4, 7),
             Other(s) => return guess_version(s),
         };
         Some(ModelVersion::new(v.0, v.1))
@@ -1869,6 +1943,9 @@ pub fn get_ai_model_provider_name(ai_model: &AiModel) -> &str {
             GoogleModel::Gemini36Flash(_) => "gemini-3.6-flash",
             GoogleModel::Gemini37Flash(_) => "gemini-3.7-flash",
             GoogleModel::Gemini38Flash(_) => "gemini-3.8-flash",
+            GoogleModel::Gemini4Carbon(_) => "gemini-4-carbon",
+            GoogleModel::Gemini4Neon(_) => "gemini-4-neon",
+            GoogleModel::Gemini4Hydrogen(_) => "gemini-4-hydrogen",
             GoogleModel::Other(name) => name,
         },
         AiModel::LlamaCpp(model) => match model {
@@ -1906,6 +1983,10 @@ pub fn get_ai_model_provider_name(ai_model: &AiModel) -> &str {
             OpenAiModel::Gpt6Sol(_) => "gpt-6-sol",
             OpenAiModel::Gpt6Luna(_) => "gpt-6-luna",
             OpenAiModel::Gpt61Sol(_) => "gpt-6.1-sol",
+            OpenAiModel::Gpt61Terra(_) => "gpt-6.1-terra",
+            OpenAiModel::Gpt62Sol(_) => "gpt-6.2-sol",
+            OpenAiModel::Gpt62Astra(_) => "gpt-6.2-astra",
+            OpenAiModel::Gpt63Astra(_) => "gpt-6.3-astra",
             OpenAiModel::Gpt4o => "gpt-4o-2024-11-20",
             OpenAiModel::Gpt4oMini => "gpt-4o-mini-2024-07-18",
             OpenAiModel::O1 => "o1-2024-12-17",
@@ -1925,6 +2006,7 @@ pub fn get_ai_model_provider_name(ai_model: &AiModel) -> &str {
             XaiModel::Grok3MiniFast => "grok-3-mini-fast",
             XaiModel::Grok4 => "grok-4-0709",
             XaiModel::Grok46 => "grok-4.6",
+            XaiModel::Grok47 => "grok-4.7",
             XaiModel::Other(name) => name,
         },
     }
@@ -2018,6 +2100,15 @@ pub fn get_ai_model_display_name(ai_model: &AiModel) -> String {
             GoogleModel::Gemini38Flash(opts) => {
                 format!("gemini-3.8-flash{}", get_gemini_opts_display(opts))
             }
+            GoogleModel::Gemini4Carbon(opts) => {
+                format!("gemini-4-carbon{}", get_gemini_opts_display(opts))
+            }
+            GoogleModel::Gemini4Neon(opts) => {
+                format!("gemini-4-neon{}", get_gemini_opts_display(opts))
+            }
+            GoogleModel::Gemini4Hydrogen(opts) => {
+                format!("gemini-4-hydrogen{}", get_gemini_opts_display(opts))
+            }
             GoogleModel::Other(name) => name.clone(),
         },
         AiModel::LlamaCpp(model) => match model {
@@ -2057,6 +2148,16 @@ pub fn get_ai_model_display_name(ai_model: &AiModel) -> String {
             OpenAiModel::Gpt6Sol(opts) => format!("gpt-6-sol{}", get_gpt5_opts_display(opts)),
             OpenAiModel::Gpt6Luna(opts) => format!("gpt-6-luna{}", get_gpt5_opts_display(opts)),
             OpenAiModel::Gpt61Sol(opts) => format!("gpt-6.1-sol{}", get_gpt5_opts_display(opts)),
+            OpenAiModel::Gpt61Terra(opts) => {
+                format!("gpt-6.1-terra{}", get_gpt5_opts_display(opts))
+            }
+            OpenAiModel::Gpt62Sol(opts) => format!("gpt-6.2-sol{}", get_gpt5_opts_display(opts)),
+            OpenAiModel::Gpt62Astra(opts) => {
+                format!("gpt-6.2-astra{}", get_gpt5_opts_display(opts))
+            }
+            OpenAiModel::Gpt63Astra(opts) => {
+                format!("gpt-6.3-astra{}", get_gpt5_opts_display(opts))
+            }
             OpenAiModel::Gpt4o => "gpt-4o".to_string(),
             OpenAiModel::Gpt4oMini => "gpt-4o-mini".to_string(),
             OpenAiModel::O1 => "o1".to_string(),
@@ -2076,6 +2177,7 @@ pub fn get_ai_model_display_name(ai_model: &AiModel) -> String {
             XaiModel::Grok3MiniFast => "grok-3-mini-fast".to_string(),
             XaiModel::Grok4 => "grok-4".to_string(),
             XaiModel::Grok46 => "grok-4.6".to_string(),
+            XaiModel::Grok47 => "grok-4.7".to_string(),
             XaiModel::Other(name) => name.clone(),
         },
     }
@@ -2309,7 +2411,10 @@ pub fn get_ai_model_max_output_tokens(ai_model: &AiModel) -> Option<u32> {
             | GoogleModel::Gemini35FlashLite(_)
             | GoogleModel::Gemini36Flash(_)
             | GoogleModel::Gemini37Flash(_)
-            | GoogleModel::Gemini38Flash(_) => 65_536,
+            | GoogleModel::Gemini38Flash(_)
+            | GoogleModel::Gemini4Carbon(_)
+            | GoogleModel::Gemini4Neon(_)
+            | GoogleModel::Gemini4Hydrogen(_) => 65_536,
             GoogleModel::Other(_) => match model.version() {
                 Some(v) if v >= ModelVersion::new(2, 5) => 65_536,
                 _ => 8_192,
@@ -2341,7 +2446,11 @@ pub fn get_ai_model_max_output_tokens(ai_model: &AiModel) -> Option<u32> {
             | OpenAiModel::Gpt6Astra(_)
             | OpenAiModel::Gpt6Sol(_)
             | OpenAiModel::Gpt6Luna(_)
-            | OpenAiModel::Gpt61Sol(_) => 128_000,
+            | OpenAiModel::Gpt61Sol(_)
+            | OpenAiModel::Gpt61Terra(_)
+            | OpenAiModel::Gpt62Sol(_)
+            | OpenAiModel::Gpt62Astra(_)
+            | OpenAiModel::Gpt63Astra(_) => 128_000,
             OpenAiModel::Other(name) => match model.version() {
                 Some(v) if v >= ModelVersion::new(5, 0) && !name.contains("chat") => 128_000,
                 Some(v) if v >= ModelVersion::new(4, 1) => 16_384,
@@ -2356,7 +2465,8 @@ pub fn get_ai_model_max_output_tokens(ai_model: &AiModel) -> Option<u32> {
             | XaiModel::Grok3Mini
             | XaiModel::Grok3MiniFast
             | XaiModel::Grok4
-            | XaiModel::Grok46 => 128_000,
+            | XaiModel::Grok46
+            | XaiModel::Grok47 => 128_000,
             XaiModel::Other(_) => 128_000,
         },
     };
@@ -2410,6 +2520,9 @@ pub fn is_ai_model_supported_by_hai_router(ai_model: &AiModel) -> bool {
                 | GoogleModel::Gemini36Flash(_)
                 | GoogleModel::Gemini37Flash(_)
                 | GoogleModel::Gemini38Flash(_)
+                | GoogleModel::Gemini4Carbon(_)
+                | GoogleModel::Gemini4Neon(_)
+                | GoogleModel::Gemini4Hydrogen(_)
         ),
         AiModel::LlamaCpp(_) => false,
         AiModel::Ollama(_) => false,
@@ -2438,6 +2551,10 @@ pub fn is_ai_model_supported_by_hai_router(ai_model: &AiModel) -> bool {
                 | OpenAiModel::Gpt6Sol(_)
                 | OpenAiModel::Gpt6Luna(_)
                 | OpenAiModel::Gpt61Sol(_)
+                | OpenAiModel::Gpt61Terra(_)
+                | OpenAiModel::Gpt62Sol(_)
+                | OpenAiModel::Gpt62Astra(_)
+                | OpenAiModel::Gpt63Astra(_)
                 | OpenAiModel::Gpt4o
                 | OpenAiModel::Gpt4oMini
                 | OpenAiModel::O1
@@ -2455,6 +2572,7 @@ pub fn is_ai_model_supported_by_hai_router(ai_model: &AiModel) -> bool {
                 | XaiModel::Grok3MiniFast
                 | XaiModel::Grok4
                 | XaiModel::Grok46
+                | XaiModel::Grok47
         ),
     }
 }
@@ -2596,10 +2714,20 @@ pub fn model_default_agentic(model: &AiModel) -> bool {
         AiModel::OpenAi(
             OpenAiModel::Gpt56Sol(_)
             | OpenAiModel::Gpt56Terra(_)
+            | OpenAiModel::Gpt6Astra(_)
             | OpenAiModel::Gpt6Sol(_)
-            | OpenAiModel::Gpt61Sol(_),
+            | OpenAiModel::Gpt61Sol(_)
+            | OpenAiModel::Gpt61Terra(_)
+            | OpenAiModel::Gpt62Astra(_)
+            | OpenAiModel::Gpt62Sol(_)
+            | OpenAiModel::Gpt63Astra(_),
         ) => true,
-        AiModel::Google(GoogleModel::Gemini38Flash(_)) => true,
+        AiModel::Google(
+            GoogleModel::Gemini38Flash(_)
+            | GoogleModel::Gemini4Carbon(_)
+            | GoogleModel::Gemini4Neon(_)
+            | GoogleModel::Gemini4Hydrogen(_),
+        ) => true,
         AiModel::DeepSeek(DeepSeekModel::DeepSeekV41Flash(_)) => true,
         _ => false,
     }
@@ -2994,7 +3122,7 @@ pub fn choose_init_ai_model(cfg: &Config) -> AiModel {
     if let Some(ai_model) = default_ai_model {
         ai_model
     } else if get_openai_api_key(cfg).is_some() {
-        AiModel::OpenAi(OpenAiModel::Gpt61Sol(Gpt5Options {
+        AiModel::OpenAi(OpenAiModel::Gpt62Sol(Gpt5Options {
             reasoning_effort: None,
             verbosity: None,
         }))
@@ -3010,15 +3138,15 @@ pub fn choose_init_ai_model(cfg: &Config) -> AiModel {
             visible_reasoning: None,
         }))
     } else if get_google_api_key(cfg).is_some() {
-        AiModel::Google(GoogleModel::Gemini38Flash(GeminiOptions {
+        AiModel::Google(GoogleModel::Gemini4Neon(GeminiOptions {
             thinking_level: None,
         }))
     } else if get_xai_api_key(cfg).is_some() {
-        AiModel::Xai(XaiModel::Grok46)
+        AiModel::Xai(XaiModel::Grok47)
     } else {
         // Do not default to a llama.cpp or ollama model since there are too
         // many options and it is not clear which one to use.
-        AiModel::OpenAi(OpenAiModel::Gpt61Sol(Gpt5Options {
+        AiModel::OpenAi(OpenAiModel::Gpt62Sol(Gpt5Options {
             reasoning_effort: None,
             verbosity: None,
         }))

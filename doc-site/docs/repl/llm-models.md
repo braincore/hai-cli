@@ -40,11 +40,11 @@ supports all the capabilities (images, tools) utilized in the conversation.
 
 | Provider   | Notable Models (Not Comprehensive)      |
 |------------|-----------------------------------------|
-| OpenAI     | gpt-6-astra (`astra`), gpt-5.6-sol (`sol`), gpt-5.6-terra (`terra`), gpt-5.6-luna (`luna`) |
-| Anthropic  | opus-5 (`opus`), sonnet-5 (`sonnet`)    |
-| Google     | gemini-3.1-pro (`geminipro`), gemini-3.8-flash (`flash`) |
-| DeepSeek   | v4.1-flash (`ds`)      |
-| xAI        | grok-4.6 (`grok`)                       |
+| OpenAI     | gpt-6.3-astra (`astra`), gpt-6.2-sol (`sol`), gpt-6.1-terra (`terra`), gpt-6-luna (`luna`) |
+| Anthropic  | opus-5.5 (`opus`), sonnet-5.5 (`sonnet`)    |
+| Google     | gemini-4-carbon (`carbon`), gemini-4-neon (`neon`), gemini-4-hydrogen (`hydrogen`) |
+| DeepSeek   | v4.1-flash (`ds`)                       |
+| xAI        | grok-4.7 (`grok`)                       |
 | Ollama     | gemma4:26b, gpt-oss:20b                 |
 
 If a model doesn’t have a built-in shortcut, or if you want to use a specific
@@ -76,16 +76,17 @@ delimited keys or key-values following the model name:
 | GPT-5      | `reasoning` (`r`) | `minimal` (`min`), `low` (`l`), `medium` (`m`), `high` (`h`)|
 | GPT-5      | `verbosity` (`v`) | `low` (`l`), `medium` (`m`), `high` (`h`)                   |
 | GPT-5.2    | `reasoning` (`r`) | GPT-5 reasoning options, `none` (`n`), `xhigh` (`xh`)       |
+| Gemini-4   | `reasoning` (`r`) | `minimal` (`min`), `low` (`l`), `medium` (`m`), `high` (`h`)|
 | Gemini-3   | `reasoning` (`r`) | `minimal` (`min`), `low` (`l`), `medium` (`m`), `high` (`h`)|
-| Sonnet-3.7 | `thinking` (`t`)  | none, setting key alone is sufficient                       |
-| Sonnet-4.x | `thinking` (`t`)  | none, setting key alone is sufficient                       |
-| Sonnet-4.x | `summarize` (`s`) | none, setting key alone is sufficient                       |
 | Sonnet-5.x | `thinking` (`t`)  | none, setting key alone is sufficient                       |
 | Sonnet-5.x | `summarize` (`s`) | none, setting key alone is sufficient                       |
-| Opus-4.x   | `thinking` (`t`)  | none, setting key alone is sufficient                       |
-| Opus-4.x   | `summarize` (`s`) | none, setting key alone is sufficient                       |
+| Sonnet-4.x | `thinking` (`t`)  | none, setting key alone is sufficient                       |
+| Sonnet-4.x | `summarize` (`s`) | none, setting key alone is sufficient                       |
+| Sonnet-3.7 | `thinking` (`t`)  | none, setting key alone is sufficient                       |
 | Opus-5.x   | `thinking` (`t`)  | none, setting key alone is sufficient                       |
 | Opus-5.x   | `summarize` (`s`) | none, setting key alone is sufficient                       |
+| Opus-4.x   | `thinking` (`t`)  | none, setting key alone is sufficient                       |
+| Opus-4.x   | `summarize` (`s`) | none, setting key alone is sufficient                       |
 | DeepSeek   | `reasoning` (`r`) | `low` (`l`), `medium` (`m`), `high` (`h`)                   |
 | DeepSeek   | `loud` (`l`)      | setting key prints reasoning tokens                         |
 

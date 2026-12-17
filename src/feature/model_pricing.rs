@@ -178,6 +178,12 @@ pub fn get_ai_model_pricing(ai_model: &AiModel) -> Option<ModelPricing> {
     const GPT61_SOL_TIERS: &[ContextTier] =
         &[above(272_000, tp(4000, 15000, Some(200), Some(5000)))];
     const GPT6_LUNA_TIERS: &[ContextTier] = &[above(272_000, tp(200, 750, Some(20), Some(250)))];
+    const GPT63_ASTRA_TIERS: &[ContextTier] =
+        &[above(272_000, tp(16000, 60000, Some(800), Some(20000)))];
+    const GPT62_SOL_TIERS: &[ContextTier] =
+        &[above(272_000, tp(4000, 15000, Some(200), Some(5000)))];
+    const GPT61_TERRA_TIERS: &[ContextTier] =
+        &[above(272_000, tp(2000, 7500, Some(100), Some(2500)))];
     const GPT56_SOL_TIERS: &[ContextTier] =
         &[above(272_000, tp(8000, 30000, Some(800), Some(10000)))];
 
@@ -252,6 +258,10 @@ pub fn get_ai_model_pricing(ai_model: &AiModel) -> Option<ModelPricing> {
             GoogleModel::Gemini36Flash(_) => mp(750, 3750, Some(75), None),
             GoogleModel::Gemini37Flash(_) => mp(750, 3750, Some(75), None),
             GoogleModel::Gemini38Flash(_) => mp(750, 3750, Some(75), None),
+            // Implicit caching only: no write charge.
+            GoogleModel::Gemini4Carbon(_) => mp(4000, 20000, Some(200), None),
+            GoogleModel::Gemini4Neon(_) => mp(3000, 15000, Some(150), None),
+            GoogleModel::Gemini4Hydrogen(_) => mp(1500, 7500, Some(75), None),
             GoogleModel::Other(_) => return None,
         },
         AiModel::LlamaCpp(_) => return None,
@@ -288,6 +298,16 @@ pub fn get_ai_model_pricing(ai_model: &AiModel) -> Option<ModelPricing> {
             OpenAiModel::Gpt61Sol(_) => {
                 mp(2000, 10000, Some(100), Some(2500)).with_context_tiers(GPT61_SOL_TIERS)
             }
+            // cache_write is the 30-minute TTL rate (12h caching unsupported).
+            OpenAiModel::Gpt61Terra(_) => {
+                mp(1000, 5000, Some(50), Some(1250)).with_context_tiers(GPT61_TERRA_TIERS)
+            }
+            OpenAiModel::Gpt62Sol(_) => {
+                mp(2000, 10000, Some(100), Some(2500)).with_context_tiers(GPT62_SOL_TIERS)
+            }
+            OpenAiModel::Gpt62Astra(_) | OpenAiModel::Gpt63Astra(_) => {
+                mp(8000, 40000, Some(400), Some(10000)).with_context_tiers(GPT63_ASTRA_TIERS)
+            }
             OpenAiModel::Gpt4o => mp(2500, 10000, Some(1250), None),
             OpenAiModel::Gpt4oMini => mp(150, 600, Some(75), None),
             OpenAiModel::O1 => mp(15000, 60000, Some(7500), None),
@@ -304,7 +324,9 @@ pub fn get_ai_model_pricing(ai_model: &AiModel) -> Option<ModelPricing> {
             XaiModel::Grok3Mini => mp(300, 500, Some(75), None),
             XaiModel::Grok3MiniFast => mp(600, 4000, Some(150), None),
             XaiModel::Grok4 => mp(3000, 15000, Some(750), None),
-            XaiModel::Grok46 => mp(2000, 6000, Some(500), None).with_context_tiers(GROK46_TIERS),
+            XaiModel::Grok46 | XaiModel::Grok47 => {
+                mp(2000, 6000, Some(500), None).with_context_tiers(GROK46_TIERS)
+            }
             XaiModel::Other(_) => return None,
         },
     };
