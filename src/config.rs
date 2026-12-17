@@ -1135,7 +1135,7 @@ pub fn read_config_as_string_create_if_missing(
             // set in a remote config.
             let default_config = r#"
 # The default AI model to use.
-#default_ai_model = "gpt-6.2-sol"
+#default_ai_model = "opus"
 
 # The default AI model in incognito mode.
 #default_incognito_ai_model = "gpt-oss:20b"
