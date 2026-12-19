@@ -1427,7 +1427,7 @@ async fn repl(
 
         // Check api-key for ai provider is set (prints error msg to stderr)
         if !matches!(session.use_hai_router, HaiRouterState::On)
-            && !config::check_api_key(&io.out, &session.ai, &cfg)
+            && !config::check_api_key(&io.out, &session.ai, &cfg, true)
         {
             continue;
         }
@@ -2338,6 +2338,15 @@ fn preprocess_cmd(out: &Out, cmd: cmd::Cmd, haivars: &HashMap<String, String>) -
 
 // --
 
+/// Prompts the AI.
+///
+/// Responsible for preparing necessary input before passing it along to the AI
+/// provider that handles the currently selected AI model.
+///
+/// If the hai-router rejects the request because the account needs funds, the
+/// hai-router is disabled for the session. If the user has an API key
+/// configured for the model's provider, the prompt is re-issued directly to
+/// the provider.
 pub async fn prompt_ai(
     io: &Io,
     msg_history: &[chat::Message],
@@ -2351,13 +2360,95 @@ pub async fn prompt_ai(
     Vec<ChatCompletionResponse>,
     Option<crate::ai_provider::usage::TokenUsage>,
 ) {
-    let api_base_url = get_api_base_url();
-    let mut used_hai_router = false;
-
     let _section_guard = io.section_begin(SectionKind::AssistantMsg {
         index: session.history.len() as u32,
         model: Some(config::ai_model_to_string(&session.ai)),
     });
+    let mut retried = false;
+    loop {
+        let res = prompt_ai_once(
+            io,
+            msg_history,
+            masked_strings,
+            session,
+            cfg,
+            ctrlc_handler,
+            force_tool_api_name.clone(),
+            debug,
+        )
+        .await;
+        match res {
+            Ok(provider_response) => {
+                if let Some(usage) = provider_response.usage {
+                    tracing::debug!(?usage, "ai provider token usage");
+                }
+                return (provider_response.responses, provider_response.usage);
+            }
+            Err(PromptAiOnceError::AlreadyReported) => return (vec![], None),
+            Err(PromptAiOnceError::Provider {
+                err,
+                used_hai_router,
+            }) => {
+                errorln!(io, "ai provider: {}", err);
+                if used_hai_router
+                    && err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("402 payment required")
+                {
+                    warnln!(
+                        io,
+                        "hai account needs funds, disabling hai-router for this session; to make permanent, use `/hai-router off`"
+                    );
+                    session::hai_router_set(session, false);
+                    if !retried {
+                        let provider = config::api_key_provider(&session.ai).unwrap_or("");
+                        if config::check_api_key(&io.out, &session.ai, cfg, false) {
+                            infoln!(io, "Retrying with your {} API key...", provider);
+                            outln!(io, "");
+                            retried = true;
+                            continue;
+                        } else {
+                            errorln!(
+                                io,
+                                "To continue: add funds to your account or `/set-key {} <key>`",
+                                provider
+                            );
+                        }
+                    }
+                }
+                return (vec![], None);
+            }
+        }
+    }
+}
+
+enum PromptAiOnceError {
+    /// Error was already printed; nothing more to do.
+    AlreadyReported,
+    /// Error from the AI provider.
+    Provider {
+        err: Box<dyn Error>,
+        used_hai_router: bool,
+    },
+}
+
+/// Single attempt at prompting the AI. Does not print provider errors; that's
+/// left to the caller.
+#[allow(clippy::too_many_arguments)]
+async fn prompt_ai_once(
+    io: &Io,
+    msg_history: &[chat::Message],
+    masked_strings: &Vec<String>,
+    session: &mut SessionState,
+    cfg: &config::Config,
+    ctrlc_handler: &mut ctrlc_handler::CtrlcHandler,
+    force_tool_api_name: Option<String>,
+    debug: bool,
+) -> Result<crate::ai_provider::AiProviderResponse, PromptAiOnceError> {
+    let api_base_url = get_api_base_url();
+    let mut used_hai_router = false;
+
     let ai_provider_response = match session.ai {
         config::AiModel::OpenAi(_)
         | config::AiModel::Google(_)
@@ -2376,7 +2467,7 @@ pub async fn prompt_ai(
                         account.token.clone()
                     } else {
                         errorln!(io, "you must be logged-in to use the hai-router");
-                        return (vec![], None);
+                        return Err(PromptAiOnceError::AlreadyReported);
                     };
                     let provider_header = match session.ai {
                         config::AiModel::OpenAi(_) => "openai".to_string(),
@@ -2385,7 +2476,7 @@ pub async fn prompt_ai(
                         config::AiModel::Xai(_) => "xai".to_string(),
                         _ => {
                             errorln!(io, "unexpected provider");
-                            return (vec![], None);
+                            return Err(PromptAiOnceError::AlreadyReported);
                         }
                     };
                     used_hai_router = true;
@@ -2420,7 +2511,7 @@ pub async fn prompt_ai(
                         ),
                         _ => {
                             errln!(io, "error: unexpected provider");
-                            return (vec![], None);
+                            return Err(PromptAiOnceError::AlreadyReported);
                         }
                     }
                 };
@@ -2497,7 +2588,7 @@ pub async fn prompt_ai(
                         account.token.clone()
                     } else {
                         errln!(io, "error: you must be logged-in to use the hai-router");
-                        return (vec![], None);
+                        return Err(PromptAiOnceError::AlreadyReported);
                     };
                     used_hai_router = true;
                     (
@@ -2606,26 +2697,10 @@ pub async fn prompt_ai(
             .await
         }
     };
-    match ai_provider_response {
-        Ok(provider_response) => {
-            if let Some(usage) = provider_response.usage {
-                tracing::debug!(?usage, "ai provider token usage");
-            }
-            (provider_response.responses, provider_response.usage)
-        }
-        Err(e) => {
-            errln!(io, "error: ai provider: {}", e);
-            if used_hai_router
-                && e.to_string()
-                    .to_ascii_lowercase()
-                    .contains("402 payment required")
-            {
-                errln!(io, "error: account needs funds, disabling hai-router");
-                session::hai_router_set(session, false);
-            }
-            (vec![], None)
-        }
-    }
+    ai_provider_response.map_err(|err| PromptAiOnceError::Provider {
+        err,
+        used_hai_router,
+    })
 }
 
 /// # Returns

@@ -2966,56 +2966,78 @@ pub fn get_xai_api_key(cfg: &Config) -> Option<String> {
         .map(|s| s.to_string()))
 }
 
-/// Prints error to terminal if key not set.
-pub fn check_api_key(out: &Out, ai: &AiModel, cfg: &Config) -> bool {
+/// Returns the `/set-key` provider name for models that require an API key.
+pub fn api_key_provider(ai: &AiModel) -> Option<&'static str> {
+    match ai {
+        AiModel::OpenAi(_) => Some("openai"),
+        AiModel::Anthropic(_) => Some("anthropic"),
+        AiModel::DeepSeek(_) => Some("deepseek"),
+        AiModel::Google(_) => Some("google"),
+        AiModel::Xai(_) => Some("xai"),
+        AiModel::LlamaCpp(_) | AiModel::Ollama(_) | AiModel::Void(_) => None,
+    }
+}
+
+/// Returns if the API key for the given AI model is set.
+pub fn check_api_key(out: &Out, ai: &AiModel, cfg: &Config, print_err: bool) -> bool {
     match ai {
         AiModel::OpenAi(_) => {
             if get_openai_api_key(cfg).is_none() {
-                errorln!(
-                    out,
-                    "model '{}' requires an OpenAI API Key: `/set-key openai <key>` OR `/hai-router on`",
-                    get_ai_model_display_name(ai)
-                );
+                if print_err {
+                    errorln!(
+                        out,
+                        "model '{}' requires an OpenAI API Key: `/set-key openai <key>` OR `/hai-router on`",
+                        get_ai_model_display_name(ai)
+                    );
+                }
                 return false;
             }
         }
         AiModel::Anthropic(_) => {
             if get_anthropic_api_key(cfg).is_none() {
-                errorln!(
-                    out,
-                    "model '{}' requires an Anthropic API Key: `/set-key anthropic <key>` OR `/hai-router on`",
-                    get_ai_model_display_name(ai)
-                );
+                if print_err {
+                    errorln!(
+                        out,
+                        "model '{}' requires an Anthropic API Key: `/set-key anthropic <key>` OR `/hai-router on`",
+                        get_ai_model_display_name(ai)
+                    );
+                }
                 return false;
             }
         }
         AiModel::DeepSeek(_) => {
             if get_deepseek_api_key(cfg).is_none() {
-                errorln!(
-                    out,
-                    "model '{}' requires a DeepSeek API Key: `/set-key deepseek <key>` OR `/hai-router on`",
-                    get_ai_model_display_name(ai)
-                );
+                if print_err {
+                    errorln!(
+                        out,
+                        "model '{}' requires a DeepSeek API Key: `/set-key deepseek <key>` OR `/hai-router on`",
+                        get_ai_model_display_name(ai)
+                    );
+                }
                 return false;
             }
         }
         AiModel::Google(_) => {
             if get_google_api_key(cfg).is_none() {
-                errorln!(
-                    out,
-                    "model '{}' requires a Google API Key: `/set-key google <key>` OR `/hai-router on`",
-                    get_ai_model_display_name(ai)
-                );
+                if print_err {
+                    errorln!(
+                        out,
+                        "model '{}' requires a Google API Key: `/set-key google <key>` OR `/hai-router on`",
+                        get_ai_model_display_name(ai)
+                    );
+                }
                 return false;
             }
         }
         AiModel::Xai(_) => {
             if get_xai_api_key(cfg).is_none() {
-                errorln!(
-                    out,
-                    "model '{}' requires an xAI API Key: `/set-key xai <key>` OR `/hai-router on`",
-                    get_ai_model_display_name(ai)
-                );
+                if print_err {
+                    errorln!(
+                        out,
+                        "model '{}' requires an xAI API Key: `/set-key xai <key>` OR `/hai-router on`",
+                        get_ai_model_display_name(ai)
+                    );
+                }
                 return false;
             }
         }
