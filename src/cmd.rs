@@ -917,6 +917,9 @@ pub struct AssetMdJqCmd {
 
     /// Filter defined in jq notation
     pub filter: Option<String>,
+
+    /// If true, write transformed metadata back to the asset
+    pub write: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1829,6 +1832,7 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
         "asset-md-jq" => Cmd::AssetMdJq(AssetMdJqCmd {
             asset_name: r.take(0),
             filter: r.body.take(),
+            write: r.opts.bool("write"),
         }),
         "asset-md-del-key" => Cmd::AssetMdDelKey(AssetMdDelKeyCmd {
             asset_name: r.take(0),

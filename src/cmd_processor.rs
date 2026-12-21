@@ -5416,7 +5416,11 @@ pub async fn process_cmd(
             }
             ProcessCmdResult::loop_next()
         }
-        cmd::Cmd::AssetMdJq(cmd::AssetMdJqCmd { asset_name, filter }) => {
+        cmd::Cmd::AssetMdJq(cmd::AssetMdJqCmd {
+            asset_name,
+            filter,
+            write,
+        }) => {
             let Some(filter) = filter else {
                 errorln!(io, "jq filter is required");
                 return ProcessCmdResult::loop_next();
@@ -5466,25 +5470,32 @@ pub async fn process_cmd(
                     return ProcessCmdResult::loop_next();
                 }
             };
+            outln!(
+                io,
+                "{}",
+                serde_json::to_string_pretty(&metadata).expect("failed to serialize metadata")
+            );
 
-            let new_md_contents =
-                serde_json::to_string(&metadata).expect("failed to serialize metadata");
+            if write {
+                let new_md_contents =
+                    serde_json::to_string(&metadata).expect("failed to serialize metadata");
 
-            use crate::api::types::asset::{AssetMetadataPutArg, PutConflictPolicy};
-            match api_client
-                .asset_metadata_put(AssetMetadataPutArg {
-                    name: asset_name,
-                    data: new_md_contents,
-                    conflict_policy: PutConflictPolicy::Override,
-                })
-                .await
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    errorln!(io, "metadata put failed: {}", e);
-                    return ProcessCmdResult::loop_next();
-                }
-            };
+                use crate::api::types::asset::{AssetMetadataPutArg, PutConflictPolicy};
+                match api_client
+                    .asset_metadata_put(AssetMetadataPutArg {
+                        name: asset_name,
+                        data: new_md_contents,
+                        conflict_policy: PutConflictPolicy::Override,
+                    })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        errorln!(io, "metadata put failed: {}", e);
+                        return ProcessCmdResult::loop_next();
+                    }
+                };
+            }
             ProcessCmdResult::loop_next()
         }
         cmd::Cmd::AssetMdDelKey(cmd::AssetMdDelKeyCmd { asset_name, key }) => {

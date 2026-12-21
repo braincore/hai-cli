@@ -2012,12 +2012,17 @@ add it to the toolbox.
             Cow::Borrowed(&[
                 arg("name", AssetName { glob_ok: false }, Required),
             ]),
-            Doc::new("Transform metadata with jq"),
+            Doc::new("Transform metadata with jq and optionally write back").more(
+                "Prefer over /asset-md-get when extracting specific keys."
+            ),
         )
         .with_body(Body::MultiLine {
             name: "filter",
             doc: "Filter defined in jq notation",
         })
+        .with_opts(&[
+            flag("write", "Write transformed metadata back to the asset"),
+        ])
         .for_audience(Audience::Both)
         .with_traits(Traits::NONE.assets()),
     ),
