@@ -843,6 +843,23 @@ Asset names can use ASCII letters, digits, `-` `_` `.` `(` `)` `/`, plus any
 non-ASCII character except whitespace and control characters. `:` is reserved
 for attachments.";
 
+pub const ASSET_METADATA_DOC: &str = "\
+Asset metadata is JSON key-value data associated with an asset. It's always
+unencrypted. Use /asset-md-* commands to manage it.
+
+While metadata keys are free to be defined by users and apps, some keys have
+special meanings.
+
+- `encrypted`: key info (do not modify)
+- `title`: human-readable title shown in UIs and indexed for /asset-search.
+- `open_with`: list of preferred asset-apps to open the asset.
+- `reader_view`: defines a jq filter to extract a reader-friendly view.
+- `format_doc`: reference to an asset that specifies the format of this one.
+- `format_open_with`: an `open_with` defined in a `format_doc`'s metadata.
+- `format_reader_view`: a `reader_view` defined in a `format_doc`'s metadata.
+
+Use /asset-md-jq to filter for these keys (and filter out `encrypted`).";
+
 pub const ATTACHMENTS_DOC: &str = "\
 Attachments are assets associated with a parent asset. An asset name containing
 `:` refers to an attachment: the part before `:` is the parent asset name, and
@@ -2231,6 +2248,7 @@ add it to the toolbox.
         .for_audience(Audience::Both)
         .with_traits(Traits::NONE.assets().interactive()),
     ),
+    note(ASSET_METADATA_DOC, &[Anchor::Family("asset")]),
     note(ATTACHMENTS_DOC, &[Anchor::Family("asset")]),
     note(ASSET_ID_DOC, &[Anchor::Family("asset")]),
     note(ASSET_READER_VIEW_DOC, &[Anchor::Family("asset")]),
