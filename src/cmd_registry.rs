@@ -1253,6 +1253,7 @@ pub static REGISTRY: &[Entry] = &[
             OPT_N,
             flag("raw", "Return raw content rather than extracting markdown"),
             OPT_HQ,
+            flag("impersonate", "Send Chrome-like User-Agent and headers."),
         ])
         .with_traits(Traits::NONE.net()),
     ),
@@ -1269,6 +1270,7 @@ pub static REGISTRY: &[Entry] = &[
             OPT_N,
             flag("raw", "Return raw content rather than extracting markdown"),
             OPT_HQ,
+            flag("impersonate", "Send Chrome-like User-Agent and headers"),
         ])
         .with_traits(Traits::NONE.net()),
     ),

@@ -1537,19 +1537,45 @@ pub async fn process_cmd(
             raw,
             show_line_numbers,
             image_hq,
+            impersonate,
         })
         | cmd::Cmd::HttpCat(cmd::HttpCatCmd {
             url,
             raw,
             show_line_numbers,
             image_hq,
+            impersonate,
         }) => {
-            let http_response = match reqwest::Client::new()
-                .get(&url)
-                .header("User-Agent", &format!("hai/{}", env!("CARGO_PKG_VERSION")))
-                .send()
-                .await
-            {
+            let request = reqwest::Client::new().get(&url);
+            let request = if impersonate {
+                // Impersonate a desktop Chrome browser. Accept-Encoding is
+                // intentionally omitted so reqwest negotiates only encodings
+                // it can decode.
+                request
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    )
+                    .header(
+                        "Accept",
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+                    )
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header(
+                        "sec-ch-ua",
+                        "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+                    )
+                    .header("sec-ch-ua-mobile", "?0")
+                    .header("sec-ch-ua-platform", "\"macOS\"")
+                    .header("Sec-Fetch-Dest", "document")
+                    .header("Sec-Fetch-Mode", "navigate")
+                    .header("Sec-Fetch-Site", "none")
+                    .header("Sec-Fetch-User", "?1")
+                    .header("Upgrade-Insecure-Requests", "1")
+            } else {
+                request.header("User-Agent", &format!("hai/{}", env!("CARGO_PKG_VERSION")))
+            };
+            let http_response = match request.send().await {
                 Ok(response) => response,
                 Err(e) => {
                     errorln!(io, "failed to fetch url: {}", e);

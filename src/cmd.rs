@@ -416,6 +416,8 @@ pub struct HttpGetCmd {
     pub show_line_numbers: bool,
     /// If it's an image, whether to load the high-resolution version
     pub image_hq: bool,
+    /// Send browser-like (Chrome) User-Agent and headers
+    pub impersonate: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -428,6 +430,8 @@ pub struct HttpCatCmd {
     pub show_line_numbers: bool,
     /// If it's an image, whether to load the high-resolution version
     pub image_hq: bool,
+    /// Send browser-like (Chrome) User-Agent and headers
+    pub impersonate: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1597,12 +1601,14 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
             raw: r.opts.bool("raw"),
             show_line_numbers: r.opts.bool("n"),
             image_hq: r.opts.bool("hq"),
+            impersonate: r.opts.bool("impersonate"),
         }),
         "http-cat" => Cmd::HttpCat(HttpCatCmd {
             url: r.take(0),
             raw: r.opts.bool("raw"),
             show_line_numbers: r.opts.bool("n"),
             image_hq: r.opts.bool("hq"),
+            impersonate: r.opts.bool("impersonate"),
         }),
 
         //
