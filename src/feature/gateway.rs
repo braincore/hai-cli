@@ -4514,6 +4514,95 @@ async fn handle_client_message(
                 }
             }
         }
+        "asset/entry/iter" => {
+            // NOTE: Cannot use `serde_json::from_value` here b/c of custom deserialization
+            let iter_arg: asset::AssetEntryIterArg = match serde_json::from_str(&arg.to_string()) {
+                Ok(arg) => arg,
+                Err(_e) => {
+                    send_bad_request_error(
+                        ws_sink,
+                        &format!("Invalid argument for {}", route.as_str()),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            match gateway_access_perm_for_asset_list_prefix_request(
+                &api_client,
+                iter_arg.prefix.as_deref().unwrap_or(""),
+                &perm_ctxs,
+            )
+            .await
+            {
+                Ok(has_perm) => {
+                    if !has_perm {
+                        send_bad_authorization_error(ws_sink, mid, "Unauthorized").await;
+                        return;
+                    }
+                }
+                Err((_asset_name, e)) => {
+                    send_error_response(ws_sink, mid, e).await;
+                    return;
+                }
+            }
+            match api_client.asset_entry_iter(iter_arg).await {
+                Ok(res) => {
+                    let resp_ok: ClientMessageResponse<
+                        asset::AssetEntryIterResult,
+                        asset::AssetEntryIterError,
+                    > = ClientMessageResponse::Ok {
+                        mid: mid.clone(),
+                        result: res,
+                        more: false,
+                    };
+                    let json_string =
+                        serde_json::to_string(&resp_ok).expect("Failed to re-serialize response");
+                    let _ = ws_sink
+                        .send(Message::Text(Utf8Bytes::from(&json_string)))
+                        .await;
+                }
+                Err(e) => {
+                    send_error_response(ws_sink, mid, e).await;
+                }
+            }
+        }
+        "asset/entry/iter/next" => {
+            // NOTE: Cannot use `serde_json::from_value` here b/c of custom deserialization
+            let iter_arg: asset::AssetEntryIterNextArg =
+                match serde_json::from_str(&arg.to_string()) {
+                    Ok(arg) => arg,
+                    Err(_e) => {
+                        send_bad_request_error(
+                            ws_sink,
+                            &format!("Invalid argument for {}", route.as_str()),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+            // NOTE: No additional permission check. Assumption is that the
+            // caller was authorized for the first entry/list call.
+            match api_client.asset_entry_iter_next(iter_arg).await {
+                Ok(res) => {
+                    let resp_ok: ClientMessageResponse<
+                        asset::AssetEntryIterResult,
+                        asset::AssetEntryIterNextError,
+                    > = ClientMessageResponse::Ok {
+                        mid: mid.clone(),
+                        result: res,
+                        more: false,
+                    };
+                    let json_string =
+                        serde_json::to_string(&resp_ok).expect("Failed to re-serialize response");
+                    let _ = ws_sink
+                        .send(Message::Text(Utf8Bytes::from(&json_string)))
+                        .await;
+                }
+                Err(e) => {
+                    send_error_response(ws_sink, mid, e).await;
+                }
+            }
+        }
         "asset/entry/search" => {
             // NOTE: Cannot use `serde_json::from_value` here b/c of custom deserialization
             let search_arg: asset::AssetEntrySearchArg =
