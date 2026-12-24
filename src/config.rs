@@ -160,6 +160,9 @@ pub fn ai_model_from_string(ai_model: &str) -> Option<AiModel> {
         "hydrogen" | "gemini4hydrogen" | "g4hydrogen" => Some(AiModel::Google(
             GoogleModel::Gemini4Hydrogen(parse_gemini_opts(opts)),
         )),
+        "helium" | "gemini4helium" | "g4helium" => Some(AiModel::Google(
+            GoogleModel::Gemini4Helium(parse_gemini_opts(opts)),
+        )),
         "gemini15pro" => Some(AiModel::Google(GoogleModel::Gemini15Pro)),
         "gemini25pro" => Some(AiModel::Google(GoogleModel::Gemini25Pro)),
         "gemini3pro" => Some(AiModel::Google(GoogleModel::Gemini3Pro(parse_gemini_opts(
@@ -291,7 +294,10 @@ pub fn ai_model_from_string(ai_model: &str) -> Option<AiModel> {
         "opus5" => Some(AiModel::Anthropic(AnthropicModel::Opus5(
             parse_anthropic46_opts(opts),
         ))),
-        "opus" | "opus55" => Some(AiModel::Anthropic(AnthropicModel::Opus55(
+        "opus55" => Some(AiModel::Anthropic(AnthropicModel::Opus55(
+            parse_anthropic46_opts(opts),
+        ))),
+        "opus" | "opus56" => Some(AiModel::Anthropic(AnthropicModel::Opus56(
             parse_anthropic46_opts(opts),
         ))),
         "sonnet35" => Some(AiModel::Anthropic(AnthropicModel::Sonnet35)),
@@ -315,7 +321,10 @@ pub fn ai_model_from_string(ai_model: &str) -> Option<AiModel> {
         "sonnet5" => Some(AiModel::Anthropic(AnthropicModel::Sonnet5(
             parse_anthropic46_opts(opts),
         ))),
-        "sonnet" | "sonnet55" => Some(AiModel::Anthropic(AnthropicModel::Sonnet55(
+        "sonnet55" => Some(AiModel::Anthropic(AnthropicModel::Sonnet55(
+            parse_anthropic46_opts(opts),
+        ))),
+        "sonnet" | "sonnet56" => Some(AiModel::Anthropic(AnthropicModel::Sonnet56(
             parse_anthropic46_opts(opts),
         ))),
         "llamacpp" => Some(AiModel::LlamaCpp(LlamaCppModel::Other("n/a".to_string()))),
@@ -403,7 +412,7 @@ pub static AUTOCOMPLETE_AI_MODEL_SUGGESTIONS: &[&str] = &[
     // Gemini models
     "carbon",
     "neon",
-    "hydrogen",
+    "helium",
     // DeepSeek models
     "deepseek",
     // xAI models
@@ -699,6 +708,10 @@ pub fn ai_model_to_string(ai_model: &AiModel) -> String {
                 let base = "opus-5.5".to_string();
                 append_anthropic46_opts(base, opts)
             }
+            AnthropicModel::Opus56(opts) => {
+                let base = "opus-5.6".to_string();
+                append_anthropic46_opts(base, opts)
+            }
             AnthropicModel::Sonnet35 => "sonnet-3.5".to_string(),
             AnthropicModel::Sonnet37(thinking) => {
                 if *thinking {
@@ -731,6 +744,10 @@ pub fn ai_model_to_string(ai_model: &AiModel) -> String {
             }
             AnthropicModel::Sonnet55(opts) => {
                 let base = "sonnet-5.5".to_string();
+                append_anthropic46_opts(base, opts)
+            }
+            AnthropicModel::Sonnet56(opts) => {
+                let base = "sonnet-5.6".to_string();
                 append_anthropic46_opts(base, opts)
             }
             AnthropicModel::Other(name) => format!("anthropic/{}", name),
@@ -803,6 +820,10 @@ pub fn ai_model_to_string(ai_model: &AiModel) -> String {
             }
             GoogleModel::Gemini4Hydrogen(opts) => {
                 let base = "gemini-4-hydrogen".to_string();
+                append_gemini_opts(base, opts)
+            }
+            GoogleModel::Gemini4Helium(opts) => {
+                let base = "gemini-4-helium".to_string();
                 append_gemini_opts(base, opts)
             }
             GoogleModel::Other(name) => format!("google/{}", name),
@@ -1502,6 +1523,7 @@ pub enum AnthropicModel {
     Opus48(Anthropic46Options),
     Opus5(Anthropic46Options),
     Opus55(Anthropic46Options),
+    Opus56(Anthropic46Options),
     Sonnet35,
     Sonnet37(bool), // If true, enables thinking
     Sonnet4(bool),  // If true, enables thinking
@@ -1509,6 +1531,7 @@ pub enum AnthropicModel {
     Sonnet46(Anthropic46Options),
     Sonnet5(Anthropic46Options),
     Sonnet55(Anthropic46Options),
+    Sonnet56(Anthropic46Options),
     Other(String),
 }
 
@@ -1542,6 +1565,7 @@ impl AnthropicModel {
             Opus48(_) => (4, 8),
             Opus5(_) => (5, 0),
             Opus55(_) => (5, 5),
+            Opus56(_) => (5, 6),
             Sonnet35 => (3, 5),
             Sonnet37(_) => (3, 7),
             Sonnet4(_) => (4, 0),
@@ -1549,6 +1573,7 @@ impl AnthropicModel {
             Sonnet46(_) => (4, 6),
             Sonnet5(_) => (5, 0),
             Sonnet55(_) => (5, 5),
+            Sonnet56(_) => (5, 6),
             Other(s) => return guess_version(s),
         };
         Some(ModelVersion::new(v.0, v.1))
@@ -1558,9 +1583,8 @@ impl AnthropicModel {
         use AnthropicModel::*;
         match self {
             Fable51(opts) | Haiku55(opts) | Opus46(opts) | Opus47(opts) | Opus48(opts)
-            | Opus5(opts) | Opus55(opts) | Sonnet46(opts) | Sonnet5(opts) | Sonnet55(opts) => {
-                Some(opts)
-            }
+            | Opus5(opts) | Opus55(opts) | Opus56(opts) | Sonnet46(opts) | Sonnet5(opts)
+            | Sonnet55(opts) | Sonnet56(opts) => Some(opts),
             Haiku35 | Opus4(_) | Opus41(_) | Opus45(_) | Sonnet35 | Sonnet37(_) | Sonnet4(_)
             | Sonnet45(_) | Other(_) => None,
         }
@@ -1617,6 +1641,7 @@ pub enum GoogleModel {
     Gemini4Carbon(GeminiOptions),
     Gemini4Neon(GeminiOptions),
     Gemini4Hydrogen(GeminiOptions),
+    Gemini4Helium(GeminiOptions),
     Other(String),
 }
 
@@ -1639,7 +1664,7 @@ impl GoogleModel {
             Gemini36Flash(_) => (3, 6),
             Gemini37Flash(_) => (3, 7),
             Gemini38Flash(_) => (3, 8),
-            Gemini4Carbon(_) | Gemini4Neon(_) | Gemini4Hydrogen(_) => (4, 0),
+            Gemini4Carbon(_) | Gemini4Neon(_) | Gemini4Hydrogen(_) | Gemini4Helium(_) => (4, 0),
             Other(s) => return guess_version(s),
         };
         Some(ModelVersion::new(v.0, v.1))
@@ -1659,7 +1684,8 @@ impl GoogleModel {
             | Gemini38Flash(opts)
             | Gemini4Carbon(opts)
             | Gemini4Neon(opts)
-            | Gemini4Hydrogen(opts) => Some(opts),
+            | Gemini4Hydrogen(opts)
+            | Gemini4Helium(opts) => Some(opts),
             Gemini15Flash | Gemini15Flash8B | Gemini15Pro | Gemini20Flash | Gemini25Flash
             | Gemini25Pro | Other(_) => None,
         }
@@ -1829,6 +1855,7 @@ pub fn get_ai_model_provider_name(ai_model: &AiModel) -> &str {
             AnthropicModel::Opus48(_) => "claude-opus-4-8",
             AnthropicModel::Opus5(_) => "claude-opus-5",
             AnthropicModel::Opus55(_) => "claude-opus-5-5",
+            AnthropicModel::Opus56(_) => "claude-opus-5-6",
             AnthropicModel::Sonnet35 => "claude-3-5-sonnet-20241022",
             AnthropicModel::Sonnet37(_) => "claude-3-7-sonnet-20250219",
             AnthropicModel::Sonnet4(_) => "claude-sonnet-4-20250514",
@@ -1836,6 +1863,7 @@ pub fn get_ai_model_provider_name(ai_model: &AiModel) -> &str {
             AnthropicModel::Sonnet46(_) => "claude-sonnet-4-6",
             AnthropicModel::Sonnet5(_) => "claude-sonnet-5",
             AnthropicModel::Sonnet55(_) => "claude-sonnet-5-5",
+            AnthropicModel::Sonnet56(_) => "claude-sonnet-5-6",
             AnthropicModel::Other(name) => name,
         },
         AiModel::DeepSeek(model) => match model {
@@ -1862,6 +1890,7 @@ pub fn get_ai_model_provider_name(ai_model: &AiModel) -> &str {
             GoogleModel::Gemini4Carbon(_) => "gemini-4-carbon",
             GoogleModel::Gemini4Neon(_) => "gemini-4-neon",
             GoogleModel::Gemini4Hydrogen(_) => "gemini-4-hydrogen",
+            GoogleModel::Gemini4Helium(_) => "gemini-4-helium",
             GoogleModel::Other(name) => name,
         },
         AiModel::LlamaCpp(model) => match model {
@@ -1955,6 +1984,9 @@ pub fn get_ai_model_display_name(ai_model: &AiModel) -> String {
             AnthropicModel::Opus55(opts) => {
                 format!("opus-5.5{}", get_anthropic46_opts_display(opts))
             }
+            AnthropicModel::Opus56(opts) => {
+                format!("opus-5.6{}", get_anthropic46_opts_display(opts))
+            }
             AnthropicModel::Sonnet35 => "sonnet-3.5".to_string(),
             AnthropicModel::Sonnet37(false) => "sonnet-3.7".to_string(),
             AnthropicModel::Sonnet37(true) => "sonnet-3.7(t)".to_string(),
@@ -1970,6 +2002,9 @@ pub fn get_ai_model_display_name(ai_model: &AiModel) -> String {
             }
             AnthropicModel::Sonnet55(opts) => {
                 format!("sonnet-5.5{}", get_anthropic46_opts_display(opts))
+            }
+            AnthropicModel::Sonnet56(opts) => {
+                format!("sonnet-5.6{}", get_anthropic46_opts_display(opts))
             }
             AnthropicModel::Other(name) => name.clone(),
         },
@@ -2024,6 +2059,9 @@ pub fn get_ai_model_display_name(ai_model: &AiModel) -> String {
             }
             GoogleModel::Gemini4Hydrogen(opts) => {
                 format!("gemini-4-hydrogen{}", get_gemini_opts_display(opts))
+            }
+            GoogleModel::Gemini4Helium(opts) => {
+                format!("gemini-4-helium{}", get_gemini_opts_display(opts))
             }
             GoogleModel::Other(name) => name.clone(),
         },
@@ -2298,11 +2336,13 @@ pub fn get_ai_model_max_output_tokens(ai_model: &AiModel) -> Option<u32> {
             | AnthropicModel::Sonnet46(_)
             | AnthropicModel::Sonnet5(_)
             | AnthropicModel::Sonnet55(_)
+            | AnthropicModel::Sonnet56(_)
             | AnthropicModel::Opus46(_)
             | AnthropicModel::Opus47(_)
             | AnthropicModel::Opus48(_)
             | AnthropicModel::Opus5(_)
-            | AnthropicModel::Opus55(_) => 128_000,
+            | AnthropicModel::Opus55(_)
+            | AnthropicModel::Opus56(_) => 128_000,
             AnthropicModel::Other(_) => match model.version() {
                 Some(v) if v < ModelVersion::new(5, 0) => 32_000,
                 _ => 64_000,
@@ -2330,7 +2370,8 @@ pub fn get_ai_model_max_output_tokens(ai_model: &AiModel) -> Option<u32> {
             | GoogleModel::Gemini38Flash(_)
             | GoogleModel::Gemini4Carbon(_)
             | GoogleModel::Gemini4Neon(_)
-            | GoogleModel::Gemini4Hydrogen(_) => 65_536,
+            | GoogleModel::Gemini4Hydrogen(_)
+            | GoogleModel::Gemini4Helium(_) => 65_536,
             GoogleModel::Other(_) => match model.version() {
                 Some(v) if v >= ModelVersion::new(2, 5) => 65_536,
                 _ => 8_192,
@@ -2406,6 +2447,7 @@ pub fn is_ai_model_supported_by_hai_router(ai_model: &AiModel) -> bool {
                     | AnthropicModel::Opus48(_)
                     | AnthropicModel::Opus5(_)
                     | AnthropicModel::Opus55(_)
+                    | AnthropicModel::Opus56(_)
                     | AnthropicModel::Sonnet35
                     | AnthropicModel::Sonnet37(_)
                     | AnthropicModel::Sonnet4(_)
@@ -2413,6 +2455,7 @@ pub fn is_ai_model_supported_by_hai_router(ai_model: &AiModel) -> bool {
                     | AnthropicModel::Sonnet46(_)
                     | AnthropicModel::Sonnet5(_)
                     | AnthropicModel::Sonnet55(_)
+                    | AnthropicModel::Sonnet56(_)
             )
         }
         AiModel::DeepSeek(model) => matches!(
@@ -2439,6 +2482,7 @@ pub fn is_ai_model_supported_by_hai_router(ai_model: &AiModel) -> bool {
                 | GoogleModel::Gemini4Carbon(_)
                 | GoogleModel::Gemini4Neon(_)
                 | GoogleModel::Gemini4Hydrogen(_)
+                | GoogleModel::Gemini4Helium(_)
         ),
         AiModel::LlamaCpp(_) => false,
         AiModel::Ollama(_) => false,
@@ -2575,10 +2619,7 @@ pub fn anthropic_model_modern_opts(
 
 /// Newer anthropic models do not support forcing a specific tool.
 pub fn anthropic_model_cannot_force_tool(anthropic_model: &AnthropicModel) -> bool {
-    matches!(
-        anthropic_model,
-        AnthropicModel::Opus55(_) | AnthropicModel::Sonnet55(_) | AnthropicModel::Haiku55(_)
-    )
+    anthropic_model.version() >= Some(ModelVersion::new(5, 5))
 }
 
 pub fn anthropic_model_temperature_deprecated(anthropic_model: &AnthropicModel) -> bool {
@@ -2625,7 +2666,9 @@ pub fn model_default_agentic(model: &AiModel) -> bool {
             | AnthropicModel::Opus48(_)
             | AnthropicModel::Opus5(_)
             | AnthropicModel::Opus55(_)
-            | AnthropicModel::Sonnet55(_),
+            | AnthropicModel::Opus56(_)
+            | AnthropicModel::Sonnet55(_)
+            | AnthropicModel::Sonnet56(_),
         ) => true,
         AiModel::OpenAi(
             OpenAiModel::Gpt56Sol(_)
@@ -2642,7 +2685,8 @@ pub fn model_default_agentic(model: &AiModel) -> bool {
             GoogleModel::Gemini38Flash(_)
             | GoogleModel::Gemini4Carbon(_)
             | GoogleModel::Gemini4Neon(_)
-            | GoogleModel::Gemini4Hydrogen(_),
+            | GoogleModel::Gemini4Hydrogen(_)
+            | GoogleModel::Gemini4Helium(_),
         ) => true,
         AiModel::DeepSeek(DeepSeekModel::DeepSeekV41Flash(_)) => true,
         AiModel::Xai(XaiModel::Grok47) => true,
@@ -3066,7 +3110,7 @@ pub fn choose_init_ai_model(cfg: &Config) -> AiModel {
             verbosity: None,
         }))
     } else if get_anthropic_api_key(cfg).is_some() {
-        AiModel::Anthropic(AnthropicModel::Sonnet55(Anthropic46Options {
+        AiModel::Anthropic(AnthropicModel::Sonnet56(Anthropic46Options {
             effort: None,
             thinking: None,
             thinking_display: None,

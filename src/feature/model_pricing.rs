@@ -210,14 +210,18 @@ pub fn get_ai_model_pricing(ai_model: &AiModel) -> Option<ModelPricing> {
             | AnthropicModel::Opus47(_)
             | AnthropicModel::Opus48(_)
             | AnthropicModel::Opus5(_) => mp(5000, 25000, Some(500), Some(6250)),
-            AnthropicModel::Opus55(_) => mp(4000, 20000, Some(200), Some(5000)),
+            AnthropicModel::Opus55(_) | AnthropicModel::Opus56(_) => {
+                mp(4000, 20000, Some(200), Some(5000))
+            }
             AnthropicModel::Sonnet35
             | AnthropicModel::Sonnet37(_)
             | AnthropicModel::Sonnet4(_)
             | AnthropicModel::Sonnet45(_)
             | AnthropicModel::Sonnet46(_) => mp(3000, 15000, Some(300), Some(3750)),
             AnthropicModel::Sonnet5(_) => mp(2000, 10000, Some(200), Some(2500)),
-            AnthropicModel::Sonnet55(_) => mp(2000, 10000, Some(100), Some(2500)),
+            AnthropicModel::Sonnet55(_) | AnthropicModel::Sonnet56(_) => {
+                mp(2000, 10000, Some(100), Some(2500))
+            }
             AnthropicModel::Other(_) => return None,
         },
         AiModel::DeepSeek(model) => {
@@ -261,7 +265,9 @@ pub fn get_ai_model_pricing(ai_model: &AiModel) -> Option<ModelPricing> {
             // Implicit caching only: no write charge.
             GoogleModel::Gemini4Carbon(_) => mp(4000, 20000, Some(200), None),
             GoogleModel::Gemini4Neon(_) => mp(3000, 15000, Some(150), None),
-            GoogleModel::Gemini4Hydrogen(_) => mp(1500, 7500, Some(75), None),
+            GoogleModel::Gemini4Hydrogen(_) | GoogleModel::Gemini4Helium(_) => {
+                mp(1500, 7500, Some(75), None)
+            }
             GoogleModel::Other(_) => return None,
         },
         AiModel::LlamaCpp(_) => return None,

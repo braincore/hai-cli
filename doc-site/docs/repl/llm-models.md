@@ -41,8 +41,8 @@ supports all the capabilities (images, tools) utilized in the conversation.
 | Provider   | Notable Models (Not Comprehensive)      |
 |------------|-----------------------------------------|
 | OpenAI     | gpt-6.3-astra (`astra`), gpt-6.2-sol (`sol`), gpt-6.1-terra (`terra`), gpt-6-luna (`luna`) |
-| Anthropic  | opus-5.5 (`opus`), sonnet-5.5 (`sonnet`)    |
-| Google     | gemini-4-carbon (`carbon`), gemini-4-neon (`neon`), gemini-4-hydrogen (`hydrogen`) |
+| Anthropic  | opus-5.6 (`opus`), sonnet-5.6 (`sonnet`)    |
+| Google     | gemini-4-carbon (`carbon`), gemini-4-neon (`neon`), gemini-4-helium (`helium`) |
 | DeepSeek   | v4.1-flash (`ds`)                       |
 | xAI        | grok-4.7 (`grok`)                       |
 | Ollama     | gemma4:26b, gpt-oss:20b                 |

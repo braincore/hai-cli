@@ -8277,7 +8277,11 @@ pub async fn process_cmd(
                 // Might reprint again below, that's okay.
                 print_ai_model_prices(io, &session.ai, true);
                 for ai in [
-                    config::AiModel::OpenAi(config::OpenAiModel::Gpt61Sol(config::Gpt5Options {
+                    config::AiModel::OpenAi(config::OpenAiModel::Gpt63Astra(config::Gpt5Options {
+                        reasoning_effort: None,
+                        verbosity: None,
+                    })),
+                    config::AiModel::OpenAi(config::OpenAiModel::Gpt62Sol(config::Gpt5Options {
                         reasoning_effort: None,
                         verbosity: None,
                     })),
@@ -8285,23 +8289,24 @@ pub async fn process_cmd(
                         reasoning_effort: None,
                         verbosity: None,
                     })),
-                    config::AiModel::OpenAi(config::OpenAiModel::Gpt6Astra(config::Gpt5Options {
-                        reasoning_effort: None,
-                        verbosity: None,
-                    })),
-                    config::AiModel::Google(config::GoogleModel::Gemini38Flash(
+                    config::AiModel::Google(config::GoogleModel::Gemini4Neon(
                         config::GeminiOptions {
                             thinking_level: None,
                         },
                     )),
-                    config::AiModel::Anthropic(config::AnthropicModel::Sonnet55(
+                    config::AiModel::Google(config::GoogleModel::Gemini4Helium(
+                        config::GeminiOptions {
+                            thinking_level: None,
+                        },
+                    )),
+                    config::AiModel::Anthropic(config::AnthropicModel::Opus56(
                         config::Anthropic46Options {
                             effort: None,
                             thinking: None,
                             thinking_display: None,
                         },
                     )),
-                    config::AiModel::Anthropic(config::AnthropicModel::Opus55(
+                    config::AiModel::Anthropic(config::AnthropicModel::Sonnet56(
                         config::Anthropic46Options {
                             effort: None,
                             thinking: None,
