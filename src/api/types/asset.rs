@@ -1494,6 +1494,8 @@ pub struct AssetEntryIterArg {
     /// The maximum number of entries to return at once. For internal reasons, fewer than `limit`
     /// may be returned.
     pub limit: u32,
+    /// Applicable when `prefix` is a pool root ("" or mount point) or starts with `:`. No-op
+    /// otherwise.
     pub include_attachments: bool,
 }
 
@@ -2612,6 +2614,7 @@ pub enum AssetEntryOp {
     Delete,
     /// Metadata for asset was added, modified, or removed.
     Metadata,
+    /// Entry is the target. Source is marked a delete.
     Move,
     /// Asset ACL was changed.
     Acl,
@@ -8354,6 +8357,10 @@ impl ::serde::ser::Serialize for AssetRevisionGetResult {
 #[non_exhaustive] // structs may have more fields added in the future.
 pub struct AssetRevisionIterArg {
     pub entry_ref: EntryRef,
+    /// If set, iteration begins at the revision adjacent to this one in `direction`. With
+    /// [`RevisionIterDirection::Older`], this may be a revision from a parent chain that the entry
+    /// forked from.
+    pub after_rev_id: Option<String>,
     pub limit: u32,
     pub direction: RevisionIterDirection,
 }
@@ -8362,9 +8369,15 @@ impl AssetRevisionIterArg {
     pub fn new(entry_ref: EntryRef) -> Self {
         AssetRevisionIterArg {
             entry_ref,
+            after_rev_id: None,
             limit: 10,
             direction: RevisionIterDirection::Older,
         }
+    }
+
+    pub fn with_after_rev_id(mut self, value: String) -> Self {
+        self.after_rev_id = Some(value);
+        self
     }
 
     pub fn with_limit(mut self, value: u32) -> Self {
@@ -8378,7 +8391,8 @@ impl AssetRevisionIterArg {
     }
 }
 
-const ASSET_REVISION_ITER_ARG_FIELDS: &[&str] = &["entry_ref", "limit", "direction"];
+const ASSET_REVISION_ITER_ARG_FIELDS: &[&str] =
+    &["entry_ref", "after_rev_id", "limit", "direction"];
 impl AssetRevisionIterArg {
     pub(crate) fn internal_deserialize<'de, V: ::serde::de::MapAccess<'de>>(
         map: V,
@@ -8391,6 +8405,7 @@ impl AssetRevisionIterArg {
         optional: bool,
     ) -> Result<Option<AssetRevisionIterArg>, V::Error> {
         let mut field_entry_ref = None;
+        let mut field_after_rev_id = None;
         let mut field_limit = None;
         let mut field_direction = None;
         let mut nothing = true;
@@ -8402,6 +8417,12 @@ impl AssetRevisionIterArg {
                         return Err(::serde::de::Error::duplicate_field("entry_ref"));
                     }
                     field_entry_ref = Some(map.next_value()?);
+                }
+                "after_rev_id" => {
+                    if field_after_rev_id.is_some() {
+                        return Err(::serde::de::Error::duplicate_field("after_rev_id"));
+                    }
+                    field_after_rev_id = Some(map.next_value()?);
                 }
                 "limit" => {
                     if field_limit.is_some() {
@@ -8427,6 +8448,7 @@ impl AssetRevisionIterArg {
         let result = AssetRevisionIterArg {
             entry_ref: field_entry_ref
                 .ok_or_else(|| ::serde::de::Error::missing_field("entry_ref"))?,
+            after_rev_id: field_after_rev_id.and_then(Option::flatten),
             limit: field_limit.unwrap_or(10),
             direction: field_direction.unwrap_or(RevisionIterDirection::Older),
         };
@@ -8439,6 +8461,9 @@ impl AssetRevisionIterArg {
     ) -> Result<(), S::Error> {
         use serde::ser::SerializeStruct;
         s.serialize_field("entry_ref", &self.entry_ref)?;
+        if let Some(val) = &self.after_rev_id {
+            s.serialize_field("after_rev_id", val)?;
+        }
         if self.limit != 10 {
             s.serialize_field("limit", &self.limit)?;
         }
@@ -8475,7 +8500,7 @@ impl ::serde::ser::Serialize for AssetRevisionIterArg {
     fn serialize<S: ::serde::ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // struct serializer
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("AssetRevisionIterArg", 3)?;
+        let mut s = serializer.serialize_struct("AssetRevisionIterArg", 4)?;
         self.internal_serialize::<S>(&mut s)?;
         s.end()
     }
@@ -8485,6 +8510,7 @@ impl ::serde::ser::Serialize for AssetRevisionIterArg {
 #[non_exhaustive] // variants may be added in the future
 pub enum AssetRevisionIterError {
     BadEntryRef,
+    BadRevId,
     NoPermission,
     /// Catch-all used for unrecognized values returned from the server. Encountering this value
     /// typically indicates that this SDK version is out of date.
@@ -8508,6 +8534,7 @@ impl<'de> ::serde::de::Deserialize<'de> for AssetRevisionIterError {
                 };
                 let value = match tag {
                     "bad_entry_ref" => AssetRevisionIterError::BadEntryRef,
+                    "bad_rev_id" => AssetRevisionIterError::BadRevId,
                     "no_permission" => AssetRevisionIterError::NoPermission,
                     _ => AssetRevisionIterError::Other,
                 };
@@ -8515,7 +8542,7 @@ impl<'de> ::serde::de::Deserialize<'de> for AssetRevisionIterError {
                 Ok(value)
             }
         }
-        const VARIANTS: &[&str] = &["bad_entry_ref", "no_permission", "other"];
+        const VARIANTS: &[&str] = &["bad_entry_ref", "bad_rev_id", "no_permission", "other"];
         deserializer.deserialize_struct("AssetRevisionIterError", VARIANTS, EnumVisitor)
     }
 }
@@ -8529,6 +8556,12 @@ impl ::serde::ser::Serialize for AssetRevisionIterError {
                 // unit
                 let mut s = serializer.serialize_struct("AssetRevisionIterError", 1)?;
                 s.serialize_field(".tag", "bad_entry_ref")?;
+                s.end()
+            }
+            AssetRevisionIterError::BadRevId => {
+                // unit
+                let mut s = serializer.serialize_struct("AssetRevisionIterError", 1)?;
+                s.serialize_field(".tag", "bad_rev_id")?;
                 s.end()
             }
             AssetRevisionIterError::NoPermission => {

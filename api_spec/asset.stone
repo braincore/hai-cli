@@ -161,6 +161,7 @@ union AssetEntryOp
     metadata
         "Metadata for asset was added, modified, or removed."
     move
+        "Entry is the target. Source is marked a delete."
     acl
         "Asset ACL was changed."
     redact RedactOp
@@ -362,7 +363,17 @@ union AssetEntryListNextError
 
 route entry/iter (AssetEntryIterArg, AssetEntryIterResult, AssetEntryIterError)
     "More than just for iteration, it contains the necessary information for
-    incrementally syncing."
+    incrementally syncing.
+
+    The earliest returned entries are of the latest non-deleted assets under a
+    prefix. These are followed by entries that report new assets and revisions
+    to assets.
+
+    It's only possible to iterate through all assets and attachments in a pool
+    together, or just the attachments for a specific asset referenced by
+    `entry_id`.
+
+    Requires read permission on the asset prefix."
 
     attrs
         auth = "user_optional"
@@ -373,6 +384,8 @@ struct AssetEntryIterArg
         "The maximum number of entries to return at once. For internal reasons,
         fewer than `limit` may be returned."
     include_attachments Boolean = false
+        "Applicable when :field:`prefix` is a pool root (\"\" or mount point) or
+        starts with `:`. No-op otherwise."
 
 struct AssetEntryIterResult
     display_prefix String?
@@ -394,6 +407,8 @@ union AssetEntryIterError
 # --
 
 route entry/iter/next (AssetEntryIterNextArg, AssetEntryIterResult, AssetEntryIterNextError)
+    "Continue iterating using the previously obtained cursor."
+
     attrs
         auth = "user_optional"
 
@@ -440,6 +455,10 @@ route revision/iter(AssetRevisionIterArg, AssetRevisionIterResult, AssetRevision
 
 struct AssetRevisionIterArg
     entry_ref EntryRef
+    after_rev_id String(min_length=1)?
+        "If set, iteration begins at the revision adjacent to this one in
+        :field:`direction`. With :field:`RevisionIterDirection.older`,
+        this may be a revision from a parent chain that the entry forked from."
     limit UInt32 = 10
     direction RevisionIterDirection = older
 
@@ -474,6 +493,7 @@ struct AssetRevision
 
 union AssetRevisionIterError
     bad_entry_ref
+    bad_rev_id
     no_permission
 
 # --

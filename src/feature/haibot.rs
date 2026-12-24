@@ -1375,6 +1375,7 @@ async fn wait_for_tip_cursor(
                 entry_ref: EntryRef::Name(asset_name.to_string()),
                 limit: 1,
                 direction: RevisionIterDirection::Newer,
+                after_rev_id: None,
             })
             .await
         {
@@ -1398,6 +1399,45 @@ async fn wait_for_tip_cursor(
     }
 }
 
+/// Get a cursor positioned immediately after `rev_id`, along with any
+/// revisions newer than it.
+async fn collect_revisions_after_rev(
+    api_client: &crate::api::client::HaiClient,
+    asset_name: &str,
+    rev_id: &str,
+) -> Result<CollectedRevisions, String> {
+    use crate::api::types::asset::{AssetRevisionIterArg, EntryRef, RevisionIterDirection};
+    const PAGE: u32 = 100;
+
+    let res = api_client
+        .asset_revision_iter(AssetRevisionIterArg {
+            entry_ref: EntryRef::Name(asset_name.to_string()),
+            after_rev_id: Some(rev_id.to_string()),
+            limit: PAGE,
+            direction: RevisionIterDirection::Newer,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let n = res.revisions.len();
+    let rev_ids: Vec<String> = res.revisions.into_iter().map(|r| r.asset.rev_id).collect();
+    let Some(next) = res.next else {
+        return Err("no cursor returned".to_string());
+    };
+    if (n as u32) < PAGE {
+        return Ok(CollectedRevisions {
+            rev_ids,
+            cursor: next.cursor,
+            error: None,
+        });
+    }
+    // Full page: keep paging forward from the returned cursor.
+    let mut rest = collect_revisions_after(api_client, &next.cursor, None).await;
+    let mut all = rev_ids;
+    all.append(&mut rest.rev_ids);
+    rest.rev_ids = all;
+    Ok(rest)
+}
+
 /// Rev IDs of the `n` most recent revisions, oldest first.
 async fn fetch_latest_rev_ids(
     api_client: &crate::api::client::HaiClient,
@@ -1411,6 +1451,7 @@ async fn fetch_latest_rev_ids(
             entry_ref: EntryRef::Name(asset_name.to_string()),
             limit: n,
             direction: RevisionIterDirection::Older,
+            after_rev_id: None,
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -1528,12 +1569,15 @@ async fn resume_watcher(
     }
 
     if collected.rev_ids.len() > RESUME_MAX_REVISIONS as usize {
-        // Too far behind: jump to the tip and only process the newest ones.
-        // Tip is fetched first so revisions landing in between are picked up
-        // by the listener (possibly redundantly) rather than skipped.
-        let tip = wait_for_tip_cursor(api_client, &job.job_key, &job.asset_name).await;
-        let rev_ids = match fetch_latest_rev_ids(api_client, &job.asset_name, RESUME_MAX_REVISIONS)
-            .await
+        // Too far behind: only process the newest ones. The cursor is derived
+        // from the newest fetched revision so it lines up exactly with the
+        // batch; anything that landed in between is appended to the batch.
+        let mut rev_ids = match fetch_latest_rev_ids(
+            api_client,
+            &job.asset_name,
+            RESUME_MAX_REVISIONS,
+        )
+        .await
         {
             Ok(rev_ids) => rev_ids,
             Err(e) => {
@@ -1544,6 +1588,34 @@ async fn resume_watcher(
                 Vec::new()
             }
         };
+        let cursor_after = match rev_ids.last() {
+            Some(last) => {
+                match collect_revisions_after_rev(api_client, &job.asset_name, last).await {
+                    Ok(mut newer) => {
+                        if let Some(e) = &newer.error {
+                            log_scheduler(&format!(
+                                "Asset watcher '{}': error while catching up ({}), continuing with {} revision(s)",
+                                job.job_key,
+                                e,
+                                rev_ids.len() + newer.rev_ids.len()
+                            ));
+                        }
+                        rev_ids.append(&mut newer.rev_ids);
+                        newer.cursor
+                    }
+                    Err(e) => {
+                        // Fall back to the tip. Revisions newer than `last`
+                        // that land before the tip is fetched are skipped.
+                        log_scheduler(&format!(
+                            "Asset watcher '{}': failed to get cursor after {} ({}), starting at tip",
+                            job.job_key, last, e
+                        ));
+                        wait_for_tip_cursor(api_client, &job.job_key, &job.asset_name).await
+                    }
+                }
+            }
+            None => wait_for_tip_cursor(api_client, &job.job_key, &job.asset_name).await,
+        };
         log_scheduler(&format!(
             "Asset watcher '{}': more than {} missed revision(s); processing only the {} most recent",
             job.job_key,
@@ -1552,7 +1624,7 @@ async fn resume_watcher(
         ));
         return RevisionBatch {
             rev_ids,
-            cursor_after: tip,
+            cursor_after,
         };
     }
 

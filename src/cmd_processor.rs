@@ -3608,6 +3608,7 @@ pub async fn process_cmd(
                     entry_ref: EntryRef::Name(asset_name.clone()),
                     limit: page_limit(0),
                     direction: RevisionIterDirection::Older,
+                    after_rev_id: None,
                 })
                 .await
             {
@@ -3827,6 +3828,7 @@ pub async fn process_cmd(
                     entry_ref: EntryRef::Name(asset_name),
                     limit: 1,
                     direction: RevisionIterDirection::Newer,
+                    after_rev_id: None,
                 })
                 .await
             {
@@ -3926,6 +3928,7 @@ pub async fn process_cmd(
                         entry_ref: EntryRef::Name(asset_name),
                         limit: 1,
                         direction: RevisionIterDirection::Newer,
+                        after_rev_id: None,
                     })
                     .await
                 {
@@ -4960,6 +4963,7 @@ pub async fn process_cmd(
                     entry_ref: EntryRef::Name(asset_name.clone()),
                     limit: std::cmp::min(10, remaining),
                     direction: RevisionIterDirection::Older,
+                    after_rev_id: None,
                 })
                 .await
             {
