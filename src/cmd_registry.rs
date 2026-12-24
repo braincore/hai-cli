@@ -2384,7 +2384,7 @@ add it to the toolbox.
             Cow::Borrowed("task-edit"),
             Cow::Borrowed("task"),
             Cow::Borrowed(&[arg("name", TaskFqn, Required)]),
-            Doc::new("Edit a task in the repository").user("Requires /account-login"),
+            Doc::new("Makes a local copy of a task for editing.").user("Requires /account-login"),
         )
         .for_audience(Audience::UserOnly)
         .with_traits(Traits::NONE.net().authed().tasks()),
