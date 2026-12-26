@@ -42,9 +42,9 @@ pub async fn start_app_and_launch_browser(
             .iter()
             .find(|g| g.service_name == prog_asset_name && (!is_task_mode_step || g.is_task_step))
         {
-            let final_url = get_asset_app_url(
+            let final_url = get_launch_url(
                 &gateway_info.addr,
-                &prog_asset_name,
+                &gateway_info.launch_tokens,
                 target_asset_name.as_deref(),
             );
             outln!(io, "Reusing existing gateway. Asset app URL: {}", final_url);
@@ -58,22 +58,23 @@ pub async fn start_app_and_launch_browser(
         }
     }
 
-    if let Some((final_url, addr, perm_addr, clients, cancel_token, auth_token)) = start_app(
-        io,
-        config_path_override,
-        ReplRemote::from_session(session),
-        db,
-        asset_blob_cache,
-        session.asset_keyring.clone(),
-        api_client,
-        cmd_filters,
-        username,
-        update_asset_tx,
-        &prog_asset_name,
-        target_asset_name.as_deref(),
-        dev_mode,
-    )
-    .await
+    if let Some((final_url, addr, perm_addr, clients, cancel_token, auth_token, launch_tokens)) =
+        start_app(
+            io,
+            config_path_override,
+            ReplRemote::from_session(session),
+            db,
+            asset_blob_cache,
+            session.asset_keyring.clone(),
+            api_client,
+            cmd_filters,
+            username,
+            update_asset_tx,
+            &prog_asset_name,
+            target_asset_name.as_deref(),
+            dev_mode,
+        )
+        .await
     {
         if skip_browser_launch {
             outln!(io, "Asset app URL: {}", final_url);
@@ -91,6 +92,7 @@ pub async fn start_app_and_launch_browser(
             clients,
             cancel_token,
             auth_token,
+            launch_tokens,
         });
         Some((final_url, addr, perm_addr))
     } else {
@@ -125,6 +127,7 @@ pub async fn start_app(
     gateway::Clients,
     tokio_util::sync::CancellationToken,
     String,
+    gateway::LaunchTokens,
 )> {
     // If local_dev_path set, launches a vite dev server (`npm run dev`) in the
     // provided project directory on a free port.
@@ -140,7 +143,7 @@ pub async fn start_app(
         None
     };
 
-    if let Ok((addr, perm_addr, clients, cancel_token, auth_token)) =
+    if let Ok((addr, perm_addr, clients, cancel_token, auth_token, launch_tokens)) =
         crate::feature::gateway::launch_gateway(
             io,
             config_path_override,
@@ -158,7 +161,7 @@ pub async fn start_app(
         )
         .await
     {
-        let final_url = get_asset_app_url(&addr, prog_asset_name, target_asset_name);
+        let final_url = get_launch_url(&addr, &launch_tokens, target_asset_name);
         Some((
             final_url,
             addr,
@@ -166,6 +169,7 @@ pub async fn start_app(
             clients,
             cancel_token,
             auth_token,
+            launch_tokens,
         ))
     } else {
         None
@@ -258,36 +262,32 @@ async fn launch_vite_dev_server(
     None
 }
 
-pub fn get_asset_app_url(
-    ws_addr: &SocketAddr,
-    prog_asset_name: &str,
-    target_asset_name: Option<&str>,
-) -> String {
+/// URL of the asset-app itself. Requires the browser to have the auth cookie,
+/// so use `get_launch_url` for a URL to open.
+pub fn get_asset_app_url(ws_addr: &SocketAddr, prog_asset_name: &str) -> String {
     let localhost_addr = format!("localhost:{}", ws_addr.port());
-    let asset_app_url = if asset_helper::get_public_asset_url(&prog_asset_name).is_some() {
+    if asset_helper::get_public_asset_url(prog_asset_name).is_some() {
         format!("http://{}{}", localhost_addr, prog_asset_name)
     } else {
         format!("http://{}/~/{}", localhost_addr, prog_asset_name)
-    };
-
-    let mut fragment_params: Vec<(&str, &str)> = Vec::new();
-    let encoded_target;
-    if let Some(ref target) = target_asset_name {
-        encoded_target = urlencoding::encode(target)
-            .replace("%2F", "/")
-            .replace("%2B", "+");
-        fragment_params.push(("asset", &encoded_target));
     }
+}
 
-    if fragment_params.is_empty() {
-        asset_app_url.to_string()
-    } else {
-        let fragment = fragment_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
-        format!("{}#{}", asset_app_url, fragment)
+/// One-time URL that authenticates the browser and forwards to the asset-app.
+fn get_launch_url(
+    ws_addr: &SocketAddr,
+    launch_tokens: &gateway::LaunchTokens,
+    target_asset_name: Option<&str>,
+) -> String {
+    let launch_url = launch_tokens.mint_url(ws_addr, gateway::LAUNCH_TOKEN_TTL);
+    match target_asset_name {
+        Some(target) => {
+            let encoded_target = urlencoding::encode(target)
+                .replace("%2F", "/")
+                .replace("%2B", "+");
+            format!("{}#asset={}", launch_url, encoded_target)
+        }
+        None => launch_url,
     }
 }
 
