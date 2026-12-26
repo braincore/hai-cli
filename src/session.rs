@@ -348,6 +348,7 @@ pub struct GatewayInfo {
     pub clients: crate::feature::gateway::Clients,
     pub cancel_token: CancellationToken,
     pub auth_token: String,
+    pub launch_tokens: crate::feature::gateway::LaunchTokens,
 }
 
 impl SessionState {

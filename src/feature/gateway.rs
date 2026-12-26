@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -122,6 +121,65 @@ pub type AssetAppOpenTokenMap = Arc<Mutex<HashMap<String, PendingAssetAppOpen>>>
 const ASSET_APP_OPEN_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 const MAX_ASSET_APP_OPEN_TOKENS: usize = 1000;
 
+/// Exchanges a one-time launch token for the gateway's auth cookie, and then
+/// forwards the browser to the asset-app (see `handle_launch`).
+///
+/// Doesn't shadow public assets (1-char usernames not allowed) nor private
+/// assets (served under `/~/`).
+const LAUNCH_PATH: &str = "/x/launch";
+
+/// TTL for launch tokens in URLs that are opened in a browser or printed.
+pub const LAUNCH_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const MAX_LAUNCH_TOKENS: usize = 1000;
+
+/// Outstanding one-time launch tokens (token -> expiry) of a single gateway.
+///
+/// A launch token is the only way for a browser to obtain the auth cookie. It
+/// isn't the auth token and cannot be used in place of it.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchTokens(Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>);
+
+impl LaunchTokens {
+    fn mint(&self, ttl: std::time::Duration) -> String {
+        let now = std::time::Instant::now();
+        let mut tokens = self.0.lock().unwrap();
+        tokens.retain(|_, expiry| now < *expiry);
+        // Bound memory usage by evicting oldest tokens.
+        if tokens.len() >= MAX_LAUNCH_TOKENS
+            && let Some(oldest) = tokens
+                .iter()
+                .min_by_key(|(_, expiry)| **expiry)
+                .map(|(token, _)| token.clone())
+        {
+            tokens.remove(&oldest);
+        }
+        let token = generate_token();
+        tokens.insert(token.clone(), now + ttl);
+        token
+    }
+
+    /// Returns true if the token was valid.
+    ///
+    /// Invalidates token immediately after checking.
+    fn consume(&self, token: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .remove(token)
+            .is_some_and(|expiry| std::time::Instant::now() < expiry)
+    }
+
+    /// Mints a token and returns the URL to launch the gateway's asset-app.
+    pub fn mint_url(&self, addr: &SocketAddr, ttl: std::time::Duration) -> String {
+        format!(
+            "http://localhost:{}{}?token={}",
+            addr.port(),
+            LAUNCH_PATH,
+            self.mint(ttl)
+        )
+    }
+}
+
 /// Hard-coded service name of the perm-gate asset-app.
 pub const PERM_GATE_SERVICE_NAME: &str = "/hai/app/perm-gate";
 const PERM_GATE_ASSET_PREFIX: &str = "/hai/app/perm-gate/";
@@ -171,7 +229,10 @@ pub struct PermGateCtx {
 /// IMPORTANT: The mode is determined solely by how the gateway was launched.
 pub enum GatewayMode {
     /// Regular asset-app gateway.
-    App,
+    App {
+        /// For making launch URLs to this gateway's perm-gate.
+        perm_gate_launch_tokens: LaunchTokens,
+    },
     /// Perm-gate gateway: serves only the perm-gate asset-app, exposes
     /// `/open` and the `perm-gate/*` websocket routes.
     PermGate(PermGateCtx),
@@ -798,7 +859,14 @@ pub async fn launch_gateway(
     auth_token: Option<&str>,
     service_name: &str,
     vite_proxy: Option<ViteProxy>,
-) -> std::io::Result<(SocketAddr, SocketAddr, Clients, CancellationToken, String)> {
+) -> std::io::Result<(
+    SocketAddr,
+    SocketAddr,
+    Clients,
+    CancellationToken,
+    String,
+    LaunchTokens,
+)> {
     // Set process-wide API limiter to limit gateway traffic (HTTP & websocket
     // routes) to the API. Otherwise, asset-apps have a tendency to overwhelm
     // the API with requests and trigger 429s which they don't handle
@@ -959,6 +1027,8 @@ pub async fn launch_gateway(
 
     let perm_request_map: PermRequestMap = Arc::new(Mutex::new(HashMap::new()));
     let asset_app_open_tokens: AssetAppOpenTokenMap = Arc::new(Mutex::new(HashMap::new()));
+    let launch_tokens = LaunchTokens::default();
+    let perm_gate_launch_tokens = LaunchTokens::default();
     let username_owned = username.map(|s| s.to_string());
     let config_path_override_owned = config_path_override.map(|s| s.to_string());
 
@@ -985,9 +1055,11 @@ pub async fn launch_gateway(
             service_name: service_name.to_string(),
             update_asset_tx: update_asset_tx.clone(),
             next_client_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            cookie_set: Arc::new(AtomicBool::new(false)),
+            launch_tokens: launch_tokens.clone(),
             vite_proxy: Arc::new(vite_proxy),
-            mode: Arc::new(GatewayMode::App),
+            mode: Arc::new(GatewayMode::App {
+                perm_gate_launch_tokens: perm_gate_launch_tokens.clone(),
+            }),
             asset_app_open_tokens: asset_app_open_tokens.clone(),
         },
     );
@@ -1019,7 +1091,7 @@ pub async fn launch_gateway(
             service_name: PERM_GATE_SERVICE_NAME.to_string(),
             update_asset_tx: update_asset_tx.clone(),
             next_client_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            cookie_set: Arc::new(AtomicBool::new(false)),
+            launch_tokens: perm_gate_launch_tokens,
             vite_proxy: Arc::new(None),
             mode: Arc::new(GatewayMode::PermGate(PermGateCtx {
                 repl_remote,
@@ -1033,7 +1105,14 @@ pub async fn launch_gateway(
         },
     );
 
-    Ok((local_addr, perm_addr, clients, cancel_token, token))
+    Ok((
+        local_addr,
+        perm_addr,
+        clients,
+        cancel_token,
+        token,
+        launch_tokens,
+    ))
 }
 
 #[derive(Clone)]
@@ -1056,7 +1135,7 @@ struct ListenerCtx {
     service_name: String,
     update_asset_tx: tokio::sync::mpsc::Sender<asset_async_writer::WorkerAssetMsg>,
     next_client_id: Arc<std::sync::atomic::AtomicU64>,
-    cookie_set: Arc<AtomicBool>,
+    launch_tokens: LaunchTokens,
     vite_proxy: Arc<Option<ViteProxy>>,
     mode: Arc<GatewayMode>,
     asset_app_open_tokens: AssetAppOpenTokenMap,
@@ -1104,7 +1183,7 @@ fn spawn_accept_loop(listener: TcpListener, cancel: CancellationToken, ctx: List
                             &ctx.service_name,
                             ctx.update_asset_tx.clone(),
                             ctx.next_client_id.clone(),
-                            ctx.cookie_set.clone(),
+                            ctx.launch_tokens.clone(),
                             ctx.vite_proxy.clone(),
                             ctx.mode.clone(),
                             ctx.asset_app_open_tokens.clone(),
@@ -1140,7 +1219,7 @@ async fn handle_connection(
     service_name: &str,
     update_asset_tx: tokio::sync::mpsc::Sender<asset_async_writer::WorkerAssetMsg>,
     next_client_id: Arc<std::sync::atomic::AtomicU64>,
-    cookie_set: Arc<AtomicBool>,
+    launch_tokens: LaunchTokens,
     vite_proxy: Arc<Option<ViteProxy>>,
     mode: Arc<GatewayMode>,
     asset_app_open_tokens: AssetAppOpenTokenMap,
@@ -1190,7 +1269,6 @@ async fn handle_connection(
             service_name,
             update_asset_tx,
             next_client_id,
-            cookie_set,
             &mode,
             &asset_app_open_tokens,
         )
@@ -1209,7 +1287,7 @@ async fn handle_connection(
             username,
             service_name,
             update_asset_tx,
-            cookie_set,
+            launch_tokens,
             vite_proxy,
             &mode,
             &asset_app_open_tokens,
@@ -1272,7 +1350,6 @@ async fn handle_websocket_connection(
     service_name: &str,
     update_asset_tx: tokio::sync::mpsc::Sender<asset_async_writer::WorkerAssetMsg>,
     next_client_id: Arc<std::sync::atomic::AtomicU64>,
-    cookie_set: Arc<AtomicBool>,
     mode: &GatewayMode,
     asset_app_open_tokens: &AssetAppOpenTokenMap,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1340,10 +1417,7 @@ async fn handle_websocket_connection(
         }
     };
 
-    let pre_authenticated =
-        cookie_set.load(std::sync::atomic::Ordering::SeqCst) && cookie_auth_valid;
-
-    if !pre_authenticated {
+    if !cookie_auth_valid {
         //
         // If not pre-authenticated via cookie, first message must be an auth message
         //
@@ -1553,7 +1627,7 @@ async fn handle_http_connection(
     username: Option<&str>,
     service_name: &str,
     update_asset_tx: tokio::sync::mpsc::Sender<asset_async_writer::WorkerAssetMsg>,
-    cookie_set: Arc<AtomicBool>,
+    launch_tokens: LaunchTokens,
     vite_proxy: Arc<Option<ViteProxy>>,
     mode: &GatewayMode,
     asset_app_open_tokens: &AssetAppOpenTokenMap,
@@ -1579,7 +1653,7 @@ async fn handle_http_connection(
         username,
         service_name,
         update_asset_tx,
-        cookie_set,
+        launch_tokens,
         vite_proxy,
         mode,
         asset_app_open_tokens,
@@ -1625,7 +1699,7 @@ async fn handle_http_request(
     username: Option<&str>,
     service_name: &str,
     update_asset_tx: tokio::sync::mpsc::Sender<asset_async_writer::WorkerAssetMsg>,
-    cookie_set: Arc<AtomicBool>,
+    launch_tokens: LaunchTokens,
     vite_proxy: Arc<Option<ViteProxy>>,
     mode: &GatewayMode,
     asset_app_open_tokens: &AssetAppOpenTokenMap,
@@ -1669,6 +1743,33 @@ async fn handle_http_request(
         );
     }
 
+    if request.path == LAUNCH_PATH {
+        return match mode {
+            GatewayMode::App { .. } => handle_launch(
+                request,
+                local_addr,
+                expected_token,
+                username,
+                service_name,
+                &launch_tokens,
+                &crate::feature::asset_app::get_asset_app_url(local_addr, service_name),
+            ),
+            GatewayMode::PermGate(_) => with_perm_gate_security_headers(handle_launch(
+                request,
+                local_addr,
+                expected_token,
+                username,
+                service_name,
+                &launch_tokens,
+                &format!(
+                    "http://localhost:{}{}",
+                    local_addr.port(),
+                    PERM_GATE_ASSET_PREFIX
+                ),
+            )),
+        };
+    }
+
     // Check token from multiple sources: cookie, bearer token, query param
     let cookie_token = request.cookie(&auth_cookie_name(service_name, username, local_addr.port()));
     let bearer_token = request.bearer_token();
@@ -1688,8 +1789,6 @@ async fn handle_http_request(
         .map(|v| v == "1")
         .unwrap_or(false);
 
-    let should_set_cookie = !cookie_set.load(std::sync::atomic::Ordering::SeqCst);
-
     let authenticated = if let Some(ct) = cookie_token {
         ct == expected_token
     } else if let Some(bt) = bearer_token {
@@ -1700,12 +1799,8 @@ async fn handle_http_request(
         false
     };
 
-    if !authenticated && !should_set_cookie {
+    if !authenticated {
         return HttpResponse::unauthorized();
-    }
-
-    if should_set_cookie {
-        cookie_set.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     // /~/ is the prefix for a user's private asset pool.
@@ -1830,18 +1925,74 @@ async fn handle_http_request(
             .with_header("Access-Control-Allow-Credentials", "true");
     }
 
-    if should_set_cookie {
-        response = response
-            .with_cookie(HttpResponse::auth_cookie(
-                username,
-                service_name,
-                local_addr,
-                expected_token,
-            ))
-            .with_header("Clear-Site-Data", "\"storage\"");
+    response
+}
+
+/// Handles `LAUNCH_PATH`: exchanges a one-time launch token for the auth cookie
+/// and forwards the browser to `landing_url` with the URL fragment intact.
+///
+/// A browser that already has the cookie is forwarded even if the token has
+/// been used so that re-opening a launch URL works.
+fn handle_launch(
+    request: &HttpRequest,
+    local_addr: &SocketAddr,
+    expected_token: &str,
+    username: Option<&str>,
+    service_name: &str,
+    launch_tokens: &LaunchTokens,
+    landing_url: &str,
+) -> HttpResponse {
+    if request.method != "GET" {
+        return HttpResponse::bad_request("Only GET supported");
+    }
+    // Only navigations. Prevents another app's JS from using up the token.
+    let sec_fetch_mode = request.header("Sec-Fetch-Mode").unwrap_or_default();
+    if request.header("Origin").is_some()
+        || (sec_fetch_mode != "navigate" && !sec_fetch_mode.is_empty())
+    {
+        return HttpResponse::unauthorized();
     }
 
-    response
+    let has_cookie = request.cookie(&auth_cookie_name(service_name, username, local_addr.port()))
+        == Some(expected_token);
+    let token_valid = request
+        .query_param("token")
+        .is_some_and(|token| launch_tokens.consume(token));
+    if !token_valid && !has_cookie {
+        let mut resp = HttpResponse::unauthorized();
+        resp.body = b"This launch link is invalid, expired, or was already used. \
+            Open the app again to get a new one."
+            .to_vec();
+        return resp;
+    }
+
+    // A page is used rather than an HTTP redirect because the cookie is
+    // `SameSite=Strict`: if the launch URL was opened from another site, the
+    // browser would omit the cookie from the redirected request. A navigation
+    // that's initiated by this page is always same-site.
+    let landing_url_js = serde_json::to_string(landing_url)
+        .expect("Failed to serialize URL")
+        .replace('<', "\\u003c");
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>Launching</title>\
+         <script>location.replace({landing_url_js} + location.hash)</script>"
+    );
+    let resp = HttpResponse::ok(html.into_bytes(), "text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_cookie(HttpResponse::auth_cookie(
+            username,
+            service_name,
+            local_addr,
+            expected_token,
+        ));
+    if has_cookie {
+        // Don't wipe the storage of an app that's already open.
+        resp
+    } else {
+        // Storage may be left over from another app that used the same port.
+        resp.with_header("Clear-Site-Data", "\"storage\"")
+    }
 }
 
 /// Like `asset_reader::get_asset_and_metadata_revision`, but if `head_only` is
@@ -3213,7 +3364,7 @@ async fn handle_client_message(
                 )
                 .await;
             }
-            GatewayMode::App => {
+            GatewayMode::App { .. } => {
                 send_bad_authorization_error(ws_sink, mid, "Unauthorized").await;
             }
         }
@@ -4023,10 +4174,13 @@ async fn handle_client_message(
                 .await;
         }
         "repl/perm/request" => {
-            if matches!(mode, GatewayMode::PermGate(_)) {
+            let GatewayMode::App {
+                perm_gate_launch_tokens,
+            } = mode
+            else {
                 send_bad_request_error(ws_sink, "Route not available to the perm-gate").await;
                 return;
-            }
+            };
             // NOTE: Cannot use `serde_json::from_value` here b/c of custom deserialization
             let perm_req_arg: ReplPermRequestArg = match serde_json::from_str(&arg.to_string()) {
                 Ok(arg) => arg,
@@ -4088,7 +4242,7 @@ async fn handle_client_message(
                 requested_perms: new_requested_perms,
                 keyring_need_unlock,
                 request_id: request_id.clone(),
-                url: perm_gate_request_url(perm_addr, &request_id),
+                url: perm_gate_request_url(perm_addr, perm_gate_launch_tokens, &request_id),
             };
             drop(perm_ctxs_guard);
             send_response::<ReplPermRequestResult, ()>(ws_sink, mid, Ok(perm_req_result), false)
@@ -5358,11 +5512,17 @@ fn perm_gate_default_perms() -> Vec<PermCtx> {
     ]
 }
 
-fn perm_gate_request_url(perm_gate_addr: &SocketAddr, request_id: &str) -> String {
+/// The URL is given to the requesting app, which could use the launch token
+/// itself. That only yields a cookie that's HttpOnly and never in the response
+/// body, so neither the app's JS nor a kernel's `/http-get` can read it.
+fn perm_gate_request_url(
+    perm_gate_addr: &SocketAddr,
+    perm_gate_launch_tokens: &LaunchTokens,
+    request_id: &str,
+) -> String {
     format!(
-        "http://localhost:{}{}#request_id={}",
-        perm_gate_addr.port(),
-        PERM_GATE_ASSET_PREFIX,
+        "{}#request_id={}",
+        perm_gate_launch_tokens.mint_url(perm_gate_addr, PERM_REQUEST_TTL),
         request_id
     )
 }
