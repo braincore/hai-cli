@@ -80,23 +80,31 @@ pub async fn start_app_and_launch_browser(
         }
     }
 
-    if let Some((final_url, addr, perm_addr, clients, cancel_token, auth_token, launch_tokens)) =
-        start_app(
-            io,
-            config_path_override,
-            ReplRemote::from_session(session),
-            db,
-            asset_blob_cache,
-            session.asset_keyring.clone(),
-            api_client,
-            cmd_filters,
-            username,
-            update_asset_tx,
-            &prog_asset_name,
-            target_asset_name.as_deref(),
-            dev_mode,
-        )
-        .await
+    if let Some((
+        final_url,
+        addr,
+        perm_addr,
+        clients,
+        cancel_token,
+        auth_token,
+        launch_tokens,
+        perm_gate_launch_url,
+    )) = start_app(
+        io,
+        config_path_override,
+        ReplRemote::from_session(session),
+        db,
+        asset_blob_cache,
+        session.asset_keyring.clone(),
+        api_client,
+        cmd_filters,
+        username,
+        update_asset_tx,
+        &prog_asset_name,
+        target_asset_name.as_deref(),
+        dev_mode,
+    )
+    .await
     {
         if skip_browser_launch {
             outln!(io, "Asset app URL: {}", final_url);
@@ -106,6 +114,7 @@ pub async fn start_app_and_launch_browser(
                 errorln!(io, "failed to open asset app in browser: {}", e);
             }
         }
+        outln!(io, "Perm-gate launch URL: {}", perm_gate_launch_url);
         session.gateways.push(crate::session::GatewayInfo {
             service_name: prog_asset_name.to_string(),
             is_task_step: is_task_mode_step,
@@ -150,6 +159,7 @@ pub async fn start_app(
     tokio_util::sync::CancellationToken,
     String,
     gateway::LaunchTokens,
+    String,
 )> {
     // If local_dev_path set, launches a vite dev server (`npm run dev`) in the
     // provided project directory on a free port.
@@ -165,25 +175,33 @@ pub async fn start_app(
         None
     };
 
-    if let Ok((addr, perm_addr, clients, cancel_token, auth_token, launch_tokens)) =
-        crate::feature::gateway::launch_gateway(
-            io,
-            config_path_override,
-            repl_remote,
-            db.clone(),
-            asset_blob_cache.clone(),
-            asset_keyring.clone(),
-            api_client.clone(),
-            cmd_filters,
-            username,
-            update_asset_tx.clone(),
-            None,
-            &prog_asset_name,
-            vite_proxy,
-        )
-        .await
+    if let Ok((
+        addr,
+        perm_addr,
+        clients,
+        cancel_token,
+        auth_token,
+        launch_tokens,
+        perm_gate_launch_tokens,
+    )) = crate::feature::gateway::launch_gateway(
+        io,
+        config_path_override,
+        repl_remote,
+        db.clone(),
+        asset_blob_cache.clone(),
+        asset_keyring.clone(),
+        api_client.clone(),
+        cmd_filters,
+        username,
+        update_asset_tx.clone(),
+        None,
+        &prog_asset_name,
+        vite_proxy,
+    )
+    .await
     {
         let final_url = get_launch_url(&addr, &launch_tokens, target_asset_name);
+        let final_perm_gate_url = get_launch_url(&perm_addr, &perm_gate_launch_tokens, None);
         Some((
             final_url,
             addr,
@@ -192,6 +210,7 @@ pub async fn start_app(
             cancel_token,
             auth_token,
             launch_tokens,
+            final_perm_gate_url,
         ))
     } else {
         None

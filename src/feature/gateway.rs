@@ -849,7 +849,7 @@ pub const GATEWAY_BASE_PORT: u16 = 1339;
 /// # Returns
 ///
 /// Ok((gateway addr, perm-server addr, clients, cancellation token, auth
-/// token, gateway launch tokens))
+/// token, gateway launch tokens, perm-gate launch tokens))
 pub async fn launch_gateway(
     io: &Io,
     config_path_override: Option<&str>,
@@ -870,6 +870,7 @@ pub async fn launch_gateway(
     Clients,
     CancellationToken,
     String,
+    LaunchTokens,
     LaunchTokens,
 )> {
     // Set process-wide API limiter to limit gateway traffic (HTTP & websocket
@@ -1096,7 +1097,7 @@ pub async fn launch_gateway(
             service_name: PERM_GATE_SERVICE_NAME.to_string(),
             update_asset_tx: update_asset_tx.clone(),
             next_client_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            launch_tokens: perm_gate_launch_tokens,
+            launch_tokens: perm_gate_launch_tokens.clone(),
             vite_proxy: Arc::new(None),
             mode: Arc::new(GatewayMode::PermGate(PermGateCtx {
                 repl_remote,
@@ -1117,6 +1118,7 @@ pub async fn launch_gateway(
         cancel_token,
         token,
         launch_tokens,
+        perm_gate_launch_tokens,
     ))
 }
 
