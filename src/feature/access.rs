@@ -12,6 +12,15 @@ use crate::asset_helper;
 pub type Access = Vec<Perm>;
 pub type AccessRef<'a> = Vec<&'a Perm>;
 
+/// Unrestricted if access isn't set at all (distinct from empty) or has the
+/// `Everything` permission.
+pub fn is_unrestricted(access: Option<&Access>) -> bool {
+    match access {
+        None => true,
+        Some(perms) => perms.iter().any(|p| matches!(p, Perm::Everything)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetPerm {
     pub read: bool,

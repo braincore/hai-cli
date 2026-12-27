@@ -671,7 +671,13 @@ pub async fn resume_chat_from_db_or_asset(
                 } else {
                     image_url.url.clone()
                 };
-                match crate::loader::resolve_image_b64(&url, false).await {
+                match crate::loader::resolve_image_b64(
+                    &url,
+                    false,
+                    !crate::feature::access::is_unrestricted(session.access.as_ref()),
+                )
+                .await
+                {
                     Ok((img_png_b64, _dim)) => {
                         if log_entry.visible {
                             io.display("image/png", &img_png_b64);
@@ -878,7 +884,7 @@ pub async fn reprint_conversation(io: &Io, history: &[db::LogEntry]) {
                 } else {
                     image_url.url.clone()
                 };
-                match crate::loader::resolve_image_b64(&url, false).await {
+                match crate::loader::resolve_image_b64(&url, false, true).await {
                     Ok((img_png_b64, _dim)) => {
                         if log_entry.visible {
                             io.display("image/png", &img_png_b64);

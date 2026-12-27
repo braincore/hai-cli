@@ -1453,9 +1453,14 @@ async fn repl(
         // - Prints errors to stderr
         //
 
-        let (msg_content, tokens) =
-            chat::prompt_to_chat_message_content(&io.out, bpe_tokenizer, &session.ai, &prompt)
-                .await;
+        let (msg_content, tokens) = chat::prompt_to_chat_message_content(
+            &io.out,
+            bpe_tokenizer,
+            &session.ai,
+            &prompt,
+            !feature::access::is_unrestricted(session.access.as_ref()),
+        )
+        .await;
 
         //
         // Append user-input to message history

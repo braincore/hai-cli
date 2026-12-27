@@ -845,6 +845,11 @@ pub const GATEWAY_BASE_PORT: u16 = 1339;
 /// * `vite_proxy` - When set, where GET requests whose asset path begins with
 ///   `asset_prefix` are proxied to instead of being served from the asset API.
 ///   Vite websocket requests are also proxied.
+///
+/// # Returns
+///
+/// Ok((gateway addr, perm-server addr, clients, cancellation token, auth
+/// token, gateway launch tokens))
 pub async fn launch_gateway(
     io: &Io,
     config_path_override: Option<&str>,
@@ -4321,7 +4326,12 @@ async fn handle_client_message(
                     return;
                 }
             };
-            match opengraph::fetch_og_tags(&fetch_arg.url).await {
+            let restricted = !perm_ctxs
+                .lock()
+                .await
+                .iter()
+                .any(|p| matches!(p.perm, Perm::Everything));
+            match opengraph::fetch_og_tags(&fetch_arg.url, restricted).await {
                 Ok(tags) => {
                     send_response::<FetchOgTagsResult, ()>(
                         ws_sink,

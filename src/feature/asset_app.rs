@@ -12,6 +12,20 @@ use crate::repl_remote::ReplRemote;
 use crate::session::SessionState;
 use crate::{errorln, outln};
 
+/// Launches an asset-app (or reuses its running gateway).
+///
+/// Use this to launch an asset-app from commands running in the CLI/REPL (e.g.
+/// /asset, /asset-open, /asset-app) or via the kernel. Not for use through
+/// gateway.
+///
+/// WARNING: Requires an unrestricted session. This is strict because it's
+/// dangerous to allow a restricted session to launch an asset-app (and see the
+/// token & connection parameters) with greater permissions than itself (not to
+/// mention the spoofing).
+///
+/// # Returns
+///
+/// Some((url to open, gateway addr, permission-server addr)) on success.
 pub async fn start_app_and_launch_browser(
     io: &Io,
     config_path_override: Option<&str>,
@@ -32,6 +46,14 @@ pub async fn start_app_and_launch_browser(
     // the vite dev server.
     dev_mode: Option<&str>,
 ) -> Option<(String, SocketAddr, SocketAddr)> {
+    if !crate::feature::access::is_unrestricted(session.access.as_ref()) {
+        errorln!(
+            io,
+            "access denied: launching an asset-app requires unrestricted access"
+        );
+        return None;
+    }
+
     let prog_asset_name = asset_helper::expand_pub_asset_name(prog_asset_name, &session.account);
     let target_asset_name =
         target_asset_name.map(|n| asset_helper::expand_pub_asset_name(n, &session.account));

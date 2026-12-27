@@ -12,12 +12,16 @@ const THUMBNAIL_MAX_DIM: u32 = 512;
 ///
 /// If `thumbnail_512px` is true, the image is downscaled to fit within a
 /// 512x512 bounding box (preserving aspect ratio, never upscaling).
+///
+/// If `restricted`, URLs to local addresses are refused.
 pub async fn resolve_image_b64(
     text: &str,
     thumbnail_512px: bool,
+    restricted: bool,
 ) -> Result<(String, (u32, u32)), Box<dyn std::error::Error>> {
     if text.starts_with("http://") || text.starts_with("https://") {
-        let response = reqwest::get(text).await?;
+        let client = crate::feature::net_guard::client_builder_for(text, restricted)?.build()?;
+        let response = client.get(text).send().await?;
 
         // Ensure that the request was successful.
         if !response.status().is_success() {

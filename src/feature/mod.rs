@@ -16,6 +16,7 @@ pub mod kernel;
 pub mod macos_se;
 pub mod mcp;
 pub mod model_pricing;
+pub mod net_guard;
 pub mod opengraph;
 pub mod ssh;
 

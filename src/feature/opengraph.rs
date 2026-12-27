@@ -12,13 +12,13 @@ pub struct OgTag {
 }
 
 /// Fetches `url` and returns OpenGraph `<meta>` tags in the order that they
-/// appear in the HTML.
-pub async fn fetch_og_tags(url: &str) -> Result<Vec<OgTag>, String> {
+/// appear in the HTML. If `restricted`, local addresses are refused.
+pub async fn fetch_og_tags(url: &str, restricted: bool) -> Result<Vec<OgTag>, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid url: {}", e))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https urls are supported".to_string());
     }
-    let client = reqwest::Client::builder()
+    let client = crate::feature::net_guard::client_builder_for(url, restricted)?
         .timeout(FETCH_OG_TAGS_TIMEOUT)
         .user_agent(concat!("hai-cli/", env!("CARGO_PKG_VERSION")))
         .build()

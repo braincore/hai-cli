@@ -93,11 +93,14 @@ pub enum ChatCompletionResponse {
 ///
 /// The `token_count` is ballpark. It's the token count of the entire `prompt`
 /// with additional tokens for each input image (low res).
+///
+/// If `restricted`, images at local addresses aren't fetched.
 pub async fn prompt_to_chat_message_content(
     out: &Out,
     bpe_tokenizer: &tiktoken_rs::CoreBPE,
     ai: &config::AiModel,
     prompt: &str,
+    restricted: bool,
 ) -> (Vec<MessageContent>, u32) {
     let mut msg_content: Vec<MessageContent> = vec![];
     let mut cur_md_group = vec![];
@@ -131,7 +134,7 @@ pub async fn prompt_to_chat_message_content(
                                 cur_md_group = vec![];
                             }
                             let image_b64_res =
-                                loader::resolve_image_b64(&img_node.url, true).await;
+                                loader::resolve_image_b64(&img_node.url, true, restricted).await;
                             match image_b64_res {
                                 Ok((img_png_b64, img_dim)) => {
                                     tokens += session::calc_image_tokens(ai, false, img_dim);

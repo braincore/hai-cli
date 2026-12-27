@@ -3149,6 +3149,12 @@ impl Registry {
             .all(|f| f.keeps(c))
     }
 
+    /// Whether `who` can execute arbitrary code (effectively an `/exec`).
+    pub fn allows_exec(&self, who: Option<Who>) -> bool {
+        self.get(Sigil::Slash, "exec")
+            .is_some_and(|c| self.allows(&c, who.unwrap_or(Who::User), &[]))
+    }
+
     /// All commands allowed for `who`, in registry order. Audience is not
     /// considered (see `lookup`).
     pub fn allowed_cmds(&self, who: Who) -> Vec<CmdSpec> {

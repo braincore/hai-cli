@@ -1346,6 +1346,7 @@ pub async fn process_cmd(
                                 match loader::resolve_image_b64(
                                     &file_path.to_string_lossy().into_owned(),
                                     use_thumbnail,
+                                    !session_is_unrestricted(session),
                                 )
                                 .await
                                 {
@@ -1546,7 +1547,21 @@ pub async fn process_cmd(
             image_hq,
             impersonate,
         }) => {
-            let request = reqwest::Client::new().get(&url);
+            // If a restricted session, do not want to allow unrestricted network access to local
+            // addresses. One specific dangerous case is accessing asset-app gateways.
+            let client = match crate::feature::net_guard::client_builder_for(
+                &url,
+                !session_is_unrestricted(session),
+            )
+            .and_then(|builder| builder.build().map_err(|e| e.to_string()))
+            {
+                Ok(client) => client,
+                Err(e) => {
+                    errorln!(io, "failed to fetch url: {}", e);
+                    return ProcessCmdResult::loop_next();
+                }
+            };
+            let request = client.get(&url);
             let request = if impersonate {
                 // Impersonate a desktop Chrome browser. Accept-Encoding is
                 // intentionally omitted so reqwest negotiates only encodings
@@ -6280,6 +6295,15 @@ pub async fn process_cmd(
             no_open,
             dev_mode,
         }) => {
+            // Dangerous b/c dev-mode is effectively arbitrary execution. Must
+            // check for execution permission.
+            if dev_mode.is_some() && !session.cmd_registry.allows_exec(cmd_input.who) {
+                errorln!(
+                    io,
+                    "access denied: /asset-app.dev_mode requires permission to execute commands"
+                );
+                return ProcessCmdResult::loop_next();
+            }
             let username = if let Some(account) = session.account.as_ref() {
                 Some(account.username.clone())
             } else {
@@ -8968,13 +8992,8 @@ fn session_access_perms(session: &SessionState) -> Option<Vec<&access::Perm>> {
     session.access.as_ref().map(|v| v.iter().collect())
 }
 
-/// Session is unrestricted if access isn't set at all (distinct from empty)
-/// or has the `Everything` permission.
 fn session_is_unrestricted(session: &SessionState) -> bool {
-    match &session.access {
-        None => true,
-        Some(perms) => perms.iter().any(|p| matches!(p, access::Perm::Everything)),
-    }
+    access::is_unrestricted(session.access.as_ref())
 }
 
 /// For cmds that aren't scoped to an asset (keyring, pools, ...). Prints an
