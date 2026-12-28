@@ -2464,7 +2464,7 @@ pub async fn process_cmd(
                 return ProcessCmdResult::loop_next();
             }
             if let Some(editor) = editor.as_deref()
-                && let Some(prog_asset_name) = editor.strip_prefix("@")
+                && let Some(prog_asset_name) = editor.strip_prefix("@@")
             {
                 crate::feature::asset_app::start_app_and_launch_browser(
                     &io,
