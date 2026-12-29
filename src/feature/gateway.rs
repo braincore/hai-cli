@@ -4380,7 +4380,7 @@ async fn handle_client_message(
                     return;
                 }
             };
-            let sign_result = match asset_crypt::sign_message_using_ed25519_key(
+            let sign_result = match asset_crypt::sign_message(
                 io,
                 asset_blob_cache,
                 asset_keyring,
@@ -4463,23 +4463,9 @@ async fn handle_client_message(
                 }
             };
             let signature_bytes = match hex::decode(&crypt_verify_arg.signature) {
-                Ok(bytes) => {
-                    let bytes: [u8; 64] = match bytes.try_into() {
-                        Ok(arr) => arr,
-                        Err(_e) => {
-                            send_response::<ReplCryptVerifyResult, ReplCryptVerifyError>(
-                                ws_sink,
-                                mid,
-                                Err(RequestError::Route(ReplCryptVerifyError::BadSignature)),
-                                false,
-                            )
-                            .await;
-                            return;
-                        }
-                    };
-                    bytes
-                }
-                Err(_e) => {
+                // Ed25519 or ECDSA P-384
+                Ok(bytes) if matches!(bytes.len(), 64 | 96) => bytes,
+                _ => {
                     send_response::<ReplCryptVerifyResult, ReplCryptVerifyError>(
                         ws_sink,
                         mid,
@@ -4490,7 +4476,7 @@ async fn handle_client_message(
                     return;
                 }
             };
-            let verify_result = match asset_crypt::verify_signature_using_ed25519_key(
+            let verify_result = match asset_crypt::verify_signature(
                 asset_blob_cache,
                 api_client,
                 &crypt_verify_arg.signer_key_id,

@@ -1,8 +1,12 @@
 //! This module provides cryptographic utilities including key generation,
 //! encryption/decryption, and signing/verification.
 //!
-//! It uses X25519 for key exchange, Ed25519 for digital signatures, and
-//! AES-GCM for symmetric encryption.
+//! ECDH P-384 and ECDSA P-384 is now the primary scheme due to EOY 2026 belief
+//! that Curve25519 is broken/weakened. See `suite_p384` for P-384 primitives
+//! and `keys` for working in a scheme-agnostic fashion.
+//!
+//! This crate implements X25519 for key exchange, Ed25519 for digital
+//! signatures, and AES-GCM for symmetric encryption.
 //!
 //! It includes password-based protection for secret keys using Argon2id and
 //! AES-GCM.
@@ -23,6 +27,12 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+
+mod keys;
+pub mod suite_p384;
+
+pub use keys::{EncryptionPublicKey, EncryptionSecretKey, SigningPublicKey, SigningSecretKey};
 
 // --
 
@@ -61,6 +71,8 @@ impl std::error::Error for CryptoError {}
 pub enum EncryptionAlgorithm {
     /// X25519 + HKDF-SHA256 + AES-256-GCM
     X25519,
+    /// Ephemeral ECDH P-384 + HKDF-SHA384 + AES-256-GCM
+    EcdhP384,
 }
 
 impl EncryptionAlgorithm {
@@ -68,6 +80,7 @@ impl EncryptionAlgorithm {
     pub fn as_str(&self) -> &'static str {
         match self {
             EncryptionAlgorithm::X25519 => "X25519",
+            EncryptionAlgorithm::EcdhP384 => suite_p384::ENCRYPTION_ALGORITHM,
         }
     }
 
@@ -75,6 +88,7 @@ impl EncryptionAlgorithm {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "X25519" => Some(EncryptionAlgorithm::X25519),
+            suite_p384::ENCRYPTION_ALGORITHM => Some(EncryptionAlgorithm::EcdhP384),
             _ => None,
         }
     }
@@ -87,6 +101,8 @@ impl EncryptionAlgorithm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigningAlgorithm {
     Ed25519,
+    /// ECDSA P-384 with SHA-384
+    EcdsaP384,
 }
 
 impl SigningAlgorithm {
@@ -94,6 +110,7 @@ impl SigningAlgorithm {
     pub fn as_str(&self) -> &'static str {
         match self {
             SigningAlgorithm::Ed25519 => "Ed25519",
+            SigningAlgorithm::EcdsaP384 => suite_p384::SIGNING_ALGORITHM,
         }
     }
 
@@ -101,24 +118,18 @@ impl SigningAlgorithm {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "Ed25519" => Some(SigningAlgorithm::Ed25519),
+            suite_p384::SIGNING_ALGORITHM => Some(SigningAlgorithm::EcdsaP384),
             _ => None,
         }
     }
 }
 
-/// A bundle of X25519 encryption and Ed25519 signing keys.
+/// A bundle of encryption and signing keys.
 pub struct KeyBundle {
-    /// X25519 encryption secret key
-    pub encryption_secret: StaticSecret,
-
-    /// X25519 encryption public key
-    pub encryption_public: PublicKey,
-
-    /// Ed25519 signing key
-    pub signing_key: SigningKey,
-
-    /// Ed25519 verifying key
-    pub verifying_key: VerifyingKey,
+    pub encryption_secret: EncryptionSecretKey,
+    pub encryption_public: EncryptionPublicKey,
+    pub signing_key: SigningSecretKey,
+    pub verifying_key: SigningPublicKey,
 }
 
 /// 256-bit AES key
@@ -181,10 +192,10 @@ impl AesKey {
 /// ```ignore
 /// // Encryption
 /// let encrypted = encrypt_aes_key(&aes_key, &recipient_public)?;
-/// let hex = encrypted.to_hex();
+/// let bytes = encrypted.to_bytes();
 ///
 /// // Decryption
-/// let encrypted = EncryptedAesKey::from_hex(&hex)?;
+/// let encrypted = EncryptedAesKey::from_bytes(&bytes)?;
 /// let aes_key = decrypt_aes_key(&encrypted, &recipient_secret)?;
 /// ```
 pub struct EncryptedAesKey {
@@ -211,11 +222,6 @@ impl EncryptedAesKey {
         out
     }
 
-    /// Format encrypted-aes key as hex string (e.g., "8f3a2b7c")
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.to_bytes())
-    }
-
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() < 44 {
             return Err(CryptoError::InvalidFormat);
@@ -231,90 +237,8 @@ impl EncryptedAesKey {
             ciphertext,
         })
     }
-
-    pub fn from_hex(s: &str) -> Result<Self, CryptoError> {
-        let bytes = hex::decode(s).map_err(|_| CryptoError::InvalidFormat)?;
-        Self::from_bytes(&bytes)
-    }
 }
 
-/// Content encrypted with AES-256-GCM using a symmetric key.
-///
-/// This structure contains the components needed to decrypt content that was
-/// encrypted with AES-256-GCM authenticated encryption. Unlike [`EncryptedAesKey`],
-/// this uses a pre-shared or previously exchanged AES key directly (no ECDH).
-///
-/// # Structure
-///
-/// - **Nonce**: 12-byte random value ensuring unique encryption for each message
-/// - **Ciphertext**: Encrypted content plus 16-byte authentication tag
-///
-/// # Encryption Scheme
-///
-/// Uses **AES-256-GCM** (Galois/Counter Mode) which provides:
-/// - **Confidentiality**: Content is encrypted and unreadable without the key
-/// - **Integrity**: Authentication tag prevents tampering
-/// - **Authenticity**: Verifies the ciphertext hasn't been modified
-///
-/// # Wire Format
-///
-/// When serialized via `to_bytes()`:
-/// ```text
-/// [nonce (12 bytes)][ciphertext (content + 16-byte auth tag)]
-/// ```
-/// Minimum size: 28 bytes (12-byte nonce + 16-byte tag for empty content)
-///
-/*
-pub struct EncryptedContent {
-    /// AES-GCM nonce (12 bytes) - must be unique for each encryption with the same key.
-    /// Randomly generated using a cryptographically secure RNG (e.g., `OsRng`).
-    pub nonce: [u8; 12],
-
-    /// AES-256-GCM ciphertext containing the encrypted content plus 16-byte authentication tag.
-    /// Size = plaintext_length + 16 bytes.
-    pub ciphertext: Vec<u8>,
-}
-
-impl EncryptedContent {
-    /// Serializes the encrypted content to bytes in the format: `[nonce || ciphertext]`
-    ///
-    /// # Returns
-    ///
-    /// A byte vector containing the nonce followed by ciphertext (minimum 28 bytes)
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + self.ciphertext.len());
-        out.extend_from_slice(&self.nonce);
-        out.extend_from_slice(&self.ciphertext);
-        out
-    }
-
-    /// Deserializes encrypted content from bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `bytes` - Byte slice containing `[nonce || ciphertext]`
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(EncryptedContent)` - Successfully parsed encrypted content
-    /// * `Err(CryptoError::InvalidFormat)` - If bytes are too short (< 12 bytes)
-    ///
-    /// # Format
-    ///
-    /// Expects at least 12 bytes:
-    /// - Bytes 0-11: Nonce
-    /// - Bytes 12+: Ciphertext (including 16-byte auth tag)
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        if bytes.len() < 12 {
-            return Err(CryptoError::InvalidFormat);
-        }
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&bytes[0..12]);
-        let ciphertext = bytes[12..].to_vec();
-        Ok(Self { nonce, ciphertext })
-    }
-}
-     */
 //
 // Key Generation
 //
@@ -362,17 +286,21 @@ impl EncryptedContent {
 /// 5. **Signing**: Use `signing_key` to sign messages you send
 /// 6. **Verification**: Others use `verifying_key` to verify your signatures
 pub fn generate_key_bundle() -> KeyBundle {
-    let encryption_secret = StaticSecret::random_from_rng(OsRng);
-    let encryption_public = PublicKey::from(&encryption_secret);
+    generate_key_bundle_for(EncryptionAlgorithm::X25519, SigningAlgorithm::Ed25519)
+}
 
-    let signing_key = SigningKey::generate(&mut OsRng);
-    let verifying_key = signing_key.verifying_key();
-
+/// Generates a key bundle using specific algorithms.
+pub fn generate_key_bundle_for(
+    encryption_algorithm: EncryptionAlgorithm,
+    signing_algorithm: SigningAlgorithm,
+) -> KeyBundle {
+    let encryption_secret = EncryptionSecretKey::generate(encryption_algorithm);
+    let signing_key = SigningSecretKey::generate(signing_algorithm);
     KeyBundle {
+        encryption_public: encryption_secret.public_key(),
         encryption_secret,
-        encryption_public,
+        verifying_key: signing_key.public_key(),
         signing_key,
-        verifying_key,
     }
 }
 
@@ -953,101 +881,6 @@ pub fn verify(
 }
 
 //
-// Key Serialization (for storage)
-//
-
-impl KeyBundle {
-    /// Exports only the public keys from this key bundle.
-    ///
-    /// Extracts the public portions of the keypairs (encryption public key and
-    /// verifying key) into a serializable format. These keys are safe to share
-    /// publicly.
-    ///
-    /// # Returns
-    ///
-    /// A [`PublicKeyBundle`] containing:
-    /// - `encryption_public`: 32-byte X25519 public key (for receiving encrypted messages)
-    /// - `verifying_key`: 32-byte Ed25519 public key (for signature verification)
-    pub fn export_public(&self) -> PublicKeyBundle {
-        PublicKeyBundle {
-            encryption_public: self.encryption_public.to_bytes(),
-            verifying_key: self.verifying_key.to_bytes(),
-        }
-    }
-
-    #[allow(dead_code)]
-    /// Exports the private keys from this key bundle for secure storage.
-    ///
-    /// Extracts the secret portions of the keypairs (encryption private key and
-    /// signing key) into a serializable format. **These keys must be kept secret
-    /// and stored securely** as they allow decryption of messages and creation
-    /// of signatures on your behalf.
-    ///
-    /// # Returns
-    ///
-    /// A [`SecretKeyBundle`] containing:
-    /// - `encryption_secret`: 32-byte X25519 private key (for decrypting messages)
-    /// - `signing_key`: 32-byte Ed25519 private key (for creating signatures)
-    pub fn export_secret(&self) -> SecretKeyBundle {
-        SecretKeyBundle {
-            encryption_secret: self.encryption_secret.as_bytes().to_owned(),
-            signing_key: self.signing_key.to_bytes(),
-        }
-    }
-
-    #[allow(dead_code)]
-    /// Reconstructs a complete key bundle from exported public and secret keys.
-    pub fn from_exported(
-        public: &PublicKeyBundle,
-        secret: &SecretKeyBundle,
-    ) -> Result<Self, CryptoError> {
-        let encryption_secret = StaticSecret::from(secret.encryption_secret);
-        let encryption_public = PublicKey::from(public.encryption_public);
-
-        let signing_key = SigningKey::from_bytes(&secret.signing_key);
-        let verifying_key = VerifyingKey::from_bytes(&public.verifying_key)
-            .map_err(|_| CryptoError::InvalidFormat)?;
-
-        Ok(KeyBundle {
-            encryption_secret,
-            encryption_public,
-            signing_key,
-            verifying_key,
-        })
-    }
-}
-
-#[derive(Clone)]
-pub struct PublicKeyBundle {
-    pub encryption_public: [u8; 32],
-    pub verifying_key: [u8; 32],
-}
-
-impl PublicKeyBundle {
-    #[allow(dead_code)]
-    /// Get the key ID for the encryption key
-    pub fn encryption_key_id(&self) -> [u8; 4] {
-        let mut key_id = [0u8; 4];
-        key_id.copy_from_slice(&self.encryption_public[0..4]);
-        key_id
-    }
-
-    #[allow(dead_code)]
-    /// Get the key ID for the signing key
-    pub fn signing_key_id(&self) -> [u8; 4] {
-        let mut key_id = [0u8; 4];
-        key_id.copy_from_slice(&self.verifying_key[0..4]);
-        key_id
-    }
-}
-
-#[derive(Clone)]
-pub struct SecretKeyBundle {
-    pub encryption_secret: [u8; 32],
-    pub signing_key: [u8; 32],
-}
-
-//
 // Encrypted Key Types
 //
 
@@ -1087,6 +920,9 @@ pub struct SecretKeyBundle {
 /// Total: 76 bytes
 /// ```
 pub struct EncryptedEncryptionKey {
+    /// Not serialized: stored in the key asset's metadata.
+    pub algorithm: EncryptionAlgorithm,
+
     /// Random 16-byte salt for Argon2id key derivation.
     /// Must be unique for each encryption to prevent rainbow table attacks.
     pub salt: [u8; 16],
@@ -1095,8 +931,8 @@ pub struct EncryptedEncryptionKey {
     /// Must be unique for each encryption with the same derived key.
     pub nonce: [u8; 12],
 
-    /// AES-256-GCM ciphertext containing the encrypted X25519 secret key (32 bytes)
-    /// plus authentication tag (16 bytes). Total: 48 bytes.
+    /// AES-256-GCM ciphertext containing the encrypted secret key (size
+    /// depends on alg) plus authentication tag (16 bytes).
     pub ciphertext: Vec<u8>,
 }
 
@@ -1105,7 +941,8 @@ impl EncryptedEncryptionKey {
     ///
     /// # Returns
     ///
-    /// A 76-byte vector (16 + 12 + 48) containing all encryption components
+    /// - x25519: A 76-byte vector (16 + 12 + 48)
+    /// - p384: A 92-byte vector (16 + 12 + 64) containing all encryption components
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + 12 + self.ciphertext.len());
         out.extend_from_slice(&self.salt);
@@ -1123,16 +960,16 @@ impl EncryptedEncryptionKey {
     /// # Returns
     ///
     /// * `Ok(EncryptedEncryptionKey)` - Successfully parsed encrypted key
-    /// * `Err(CryptoError::InvalidFormat)` - If bytes are too short (< 76 bytes)
+    /// * `Err(CryptoError::InvalidFormat)` - If the length is wrong for the algorithm
     ///
     /// # Format
     ///
-    /// Expects at least 76 bytes:
     /// - Bytes 0-15: Salt (16 bytes)
     /// - Bytes 16-27: Nonce (12 bytes)
-    /// - Bytes 28-75: Ciphertext (48 bytes: 32-byte key + 16-byte tag)
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        if bytes.len() < 76 {
+    /// - Bytes 28-75: Ciphertext (48 bytes: 32-byte key + 16-byte tag) for x25519
+    /// - Bytes 28-91: Ciphertext (64 bytes: 48-byte key + 16-byte tag) for p384
+    pub fn from_bytes(algorithm: EncryptionAlgorithm, bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != 16 + 12 + algorithm.secret_key_len() + TAG_LEN {
             return Err(CryptoError::InvalidFormat);
         }
         let mut salt = [0u8; 16];
@@ -1141,6 +978,7 @@ impl EncryptedEncryptionKey {
         nonce.copy_from_slice(&bytes[16..28]);
         let ciphertext = bytes[28..].to_vec();
         Ok(Self {
+            algorithm,
             salt,
             nonce,
             ciphertext,
@@ -1148,25 +986,25 @@ impl EncryptedEncryptionKey {
     }
 }
 
-/// Password-protected Ed25519 signing key.
+/// Password-protected signing key.
 ///
-/// Stores an Ed25519 private signing key encrypted with a password-derived key
-/// using Argon2id + AES-256-GCM. This allows secure storage of the signing key
-/// on disk or in databases without exposing the raw key material.
+/// Stores a private signing key encrypted with a password-derived key using
+/// Argon2id + AES-256-GCM. This allows secure storage of the signing key on
+/// disk or in databases without exposing the raw key material.
 ///
 /// # Structure
 ///
 /// - **Salt** (16 bytes): Random salt for Argon2id key derivation
 /// - **Nonce** (12 bytes): Random nonce for AES-256-GCM encryption
-/// - **Ciphertext** (48 bytes): Encrypted 32-byte key + 16-byte authentication tag
+/// - **Ciphertext** (var-length bytes): Encrypted key + 16-byte auth tag
 ///
 /// # Encryption Scheme
 ///
-/// Identical to [`EncryptedEncryptionKey`] but protects the Ed25519 signing key:
+/// Identical to [`EncryptedEncryptionKey`] but protects the private signing key:
 /// 1. Generate random 16-byte salt
 /// 2. Derive 32-byte key from password using Argon2id with salt
 /// 3. Generate random 12-byte nonce
-/// 4. Encrypt the Ed25519 signing key with AES-256-GCM
+/// 4. Encrypt the private signing key with AES-256-GCM
 /// 5. Store salt, nonce, and ciphertext together
 ///
 /// # Security Properties
@@ -1186,6 +1024,9 @@ impl EncryptedEncryptionKey {
 /// ```
 ///
 pub struct EncryptedSigningKey {
+    /// Not serialized: stored in the key asset's metadata.
+    pub algorithm: SigningAlgorithm,
+
     /// Random 16-byte salt for Argon2id key derivation.
     /// Must be unique for each encryption to prevent rainbow table attacks.
     pub salt: [u8; 16],
@@ -1194,8 +1035,8 @@ pub struct EncryptedSigningKey {
     /// Must be unique for each encryption with the same derived key.
     pub nonce: [u8; 12],
 
-    /// AES-256-GCM ciphertext containing the encrypted Ed25519 signing key (32 bytes)
-    /// plus authentication tag (16 bytes). Total: 48 bytes.
+    /// AES-256-GCM ciphertext containing the encrypted private signing key (var-length)
+    /// plus authentication tag (16 bytes). Total: var-length + 16 bytes.
     pub ciphertext: Vec<u8>,
 }
 
@@ -1204,7 +1045,8 @@ impl EncryptedSigningKey {
     ///
     /// # Returns
     ///
-    /// A 76-byte vector (16 + 12 + 48) containing all encryption components
+    /// - x25519: A 76-byte vector (16 + 12 + 48) containing all encryption components
+    /// - p384: A 92-byte vector (16 + 12 + 64) containing all encryption components
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + 12 + self.ciphertext.len());
         out.extend_from_slice(&self.salt);
@@ -1222,17 +1064,17 @@ impl EncryptedSigningKey {
     ///
     /// # Returns
     ///
-    /// * `Ok(EncryptedEncryptionKey)` - Successfully parsed encrypted key
-    /// * `Err(CryptoError::InvalidFormat)` - If bytes are too short (< 76 bytes)
+    /// * `Ok(EncryptedSigningKey)` - Successfully parsed encrypted key
+    /// * `Err(CryptoError::InvalidFormat)` - If the length is wrong for the algorithm
     ///
     /// # Format
     ///
-    /// Expects at least 76 bytes:
     /// - Bytes 0-15: Salt (16 bytes)
     /// - Bytes 16-27: Nonce (12 bytes)
-    /// - Bytes 28-75: Ciphertext (48 bytes: 32-byte key + 16-byte tag)
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        if bytes.len() < 76 {
+    /// - Bytes 28-75: Ciphertext (48 bytes: 32-byte key + 16-byte tag) for x25519
+    /// - Bytes 28-91: Ciphertext (64 bytes: 48-byte key + 16-byte tag) for p384
+    pub fn from_bytes(algorithm: SigningAlgorithm, bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != 16 + 12 + algorithm.secret_key_len() + TAG_LEN {
             return Err(CryptoError::InvalidFormat);
         }
         let mut salt = [0u8; 16];
@@ -1241,6 +1083,7 @@ impl EncryptedSigningKey {
         nonce.copy_from_slice(&bytes[16..28]);
         let ciphertext = bytes[28..].to_vec();
         Ok(Self {
+            algorithm,
             salt,
             nonce,
             ciphertext,
@@ -1318,7 +1161,7 @@ fn derive_key_from_password(password: &[u8], salt: &[u8; 16]) -> [u8; 32] {
 /// * `Err(CryptoError::EncryptionFailed)` - If encryption fails (extremely rare)
 ///
 pub fn protect_encryption_key(
-    secret: &StaticSecret,
+    secret: &EncryptionSecretKey,
     password: &[u8],
 ) -> Result<EncryptedEncryptionKey, CryptoError> {
     let mut salt = [0u8; 16];
@@ -1333,10 +1176,11 @@ pub fn protect_encryption_key(
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(nonce, secret.as_bytes().as_ref())
+        .encrypt(nonce, secret.to_bytes().as_slice())
         .map_err(|_| CryptoError::EncryptionFailed)?;
 
     Ok(EncryptedEncryptionKey {
+        algorithm: secret.algorithm(),
         salt,
         nonce: nonce_bytes,
         ciphertext,
@@ -1370,28 +1214,23 @@ pub fn protect_encryption_key(
 pub fn unprotect_encryption_key(
     encrypted: &EncryptedEncryptionKey,
     password: &[u8],
-) -> Result<StaticSecret, CryptoError> {
+) -> Result<EncryptionSecretKey, CryptoError> {
     let derived_key = derive_key_from_password(password, &encrypted.salt);
     let cipher =
         Aes256Gcm::new_from_slice(&derived_key).map_err(|_| CryptoError::DecryptionFailed)?;
     let nonce = Nonce::from_slice(&encrypted.nonce);
 
-    let plaintext = cipher
-        .decrypt(nonce, encrypted.ciphertext.as_ref())
-        .map_err(|_| CryptoError::DecryptionFailed)?;
-
-    if plaintext.len() != 32 {
-        return Err(CryptoError::InvalidKeyLength);
-    }
-
-    let mut key_bytes = [0u8; 32];
-    key_bytes.copy_from_slice(&plaintext);
-    Ok(StaticSecret::from(key_bytes))
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(nonce, encrypted.ciphertext.as_ref())
+            .map_err(|_| CryptoError::DecryptionFailed)?,
+    );
+    EncryptionSecretKey::from_bytes(encrypted.algorithm, &plaintext)
 }
 
-/// Encrypts an Ed25519 signing key with a password for secure storage.
+/// Encrypts a signing key with a password for secure storage.
 ///
-/// Protects the Ed25519 private signing key using password-based encryption
+/// Protects the private signing key using password-based encryption
 /// (Argon2id + AES-256-GCM). This allows storing the key securely on disk or
 /// in a database. The encrypted key can only be recovered with the correct password.
 ///
@@ -1400,7 +1239,7 @@ pub fn unprotect_encryption_key(
 /// 1. Generate random 16-byte salt
 /// 2. Derive 256-bit key from password using Argon2id
 /// 3. Generate random 12-byte nonce
-/// 4. Encrypt the 32-byte Ed25519 signing key with AES-256-GCM
+/// 4. Encrypt the signing key with AES-256-GCM
 /// 5. Return salt, nonce, and ciphertext (76 bytes total)
 ///
 /// # Arguments
@@ -1413,7 +1252,7 @@ pub fn unprotect_encryption_key(
 /// * `Ok(EncryptedSigningKey)` - Password-protected key ready for storage
 /// * `Err(CryptoError::EncryptionFailed)` - If encryption fails (extremely rare)
 pub fn protect_signing_key(
-    signing_key: &SigningKey,
+    signing_key: &SigningSecretKey,
     password: &[u8],
 ) -> Result<EncryptedSigningKey, CryptoError> {
     let mut salt = [0u8; 16];
@@ -1428,20 +1267,20 @@ pub fn protect_signing_key(
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(nonce, signing_key.to_bytes().as_ref())
+        .encrypt(nonce, signing_key.to_bytes().as_slice())
         .map_err(|_| CryptoError::EncryptionFailed)?;
 
     Ok(EncryptedSigningKey {
+        algorithm: signing_key.algorithm(),
         salt,
         nonce: nonce_bytes,
         ciphertext,
     })
 }
 
-#[allow(dead_code)]
-/// Decrypts a password-protected Ed25519 signing key.
+/// Decrypts a password-protected signing key.
 ///
-/// Recovers the Ed25519 private signing key from password-protected storage.
+/// Recovers the private signing key from password-protected storage.
 /// This is the decryption counterpart to [`protect_signing_key`] and requires
 /// the same password that was used for encryption.
 ///
@@ -1451,7 +1290,7 @@ pub fn protect_signing_key(
 /// 2. Derive 256-bit key from password using Argon2id with same salt
 /// 3. Decrypt ciphertext with AES-256-GCM using stored nonce
 /// 4. Verify authentication tag (automatic in AES-GCM)
-/// 5. Reconstruct Ed25519 signing key from decrypted bytes
+/// 5. Reconstruct signing key from decrypted bytes
 ///
 /// # Arguments
 ///
@@ -1460,29 +1299,24 @@ pub fn protect_signing_key(
 ///
 /// # Returns
 ///
-/// * `Ok(SigningKey)` - Successfully recovered Ed25519 private signing key
+/// * `Ok(SigningKey)` - Successfully recovered private signing key
 /// * `Err(CryptoError::DecryptionFailed)` - Wrong password or corrupted data
-/// * `Err(CryptoError::InvalidKeyLength)` - Decrypted data is not 32 bytes
+/// * `Err(CryptoError::InvalidKeyLength)` - Decrypted data is wrong length
 pub fn unprotect_signing_key(
     encrypted: &EncryptedSigningKey,
     password: &[u8],
-) -> Result<SigningKey, CryptoError> {
+) -> Result<SigningSecretKey, CryptoError> {
     let derived_key = derive_key_from_password(password, &encrypted.salt);
     let cipher =
         Aes256Gcm::new_from_slice(&derived_key).map_err(|_| CryptoError::DecryptionFailed)?;
     let nonce = Nonce::from_slice(&encrypted.nonce);
 
-    let plaintext = cipher
-        .decrypt(nonce, encrypted.ciphertext.as_ref())
-        .map_err(|_| CryptoError::DecryptionFailed)?;
-
-    if plaintext.len() != 32 {
-        return Err(CryptoError::InvalidKeyLength);
-    }
-
-    let mut key_bytes = [0u8; 32];
-    key_bytes.copy_from_slice(&plaintext);
-    Ok(SigningKey::from_bytes(&key_bytes))
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(nonce, encrypted.ciphertext.as_ref())
+            .map_err(|_| CryptoError::DecryptionFailed)?,
+    );
+    SigningSecretKey::from_bytes(encrypted.algorithm, &plaintext)
 }
 
 //
@@ -1526,132 +1360,6 @@ impl KeyBundle {
         protect_signing_key(&self.signing_key, password)
     }
 
-    #[allow(dead_code)]
-    /// Reconstructs a key bundle from password-protected keys with separate passwords.
-    ///
-    /// Allows using different passwords for the encryption and signing keys, which
-    /// provides defense-in-depth: compromise of one password doesn't expose both keys.
-    ///
-    /// # Arguments
-    ///
-    /// * `encryption_public` - X25519 public key
-    /// * `verifying_key` - Ed25519 public key
-    /// * `encrypted_enc` - Password-protected encryption secret
-    /// * `encrypted_sign` - Password-protected signing key
-    /// * `enc_password` - Password for decrypting the encryption key
-    /// * `sign_password` - Password for decrypting the signing key
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(KeyBundle)` - Fully reconstructed key bundle
-    /// * `Err(CryptoError::DecryptionFailed)` - If either password is incorrect
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // Different passwords for different keys (more secure)
-    /// let bundle = KeyBundle::from_protected_keys(
-    ///     &encryption_public,
-    ///     &verifying_key,
-    ///     &encrypted_enc,
-    ///     &encrypted_sign,
-    ///     b"encryption_password",
-    ///     b"signing_password_extra_strong",
-    /// )?;
-    /// ```
-    pub fn from_protected_keys(
-        encryption_public: &PublicKey,
-        verifying_key: &VerifyingKey,
-        encrypted_enc: &EncryptedEncryptionKey,
-        encrypted_sign: &EncryptedSigningKey,
-        enc_password: &[u8],
-        sign_password: &[u8],
-    ) -> Result<Self, CryptoError> {
-        let encryption_secret = unprotect_encryption_key(encrypted_enc, enc_password)?;
-        let signing_key = unprotect_signing_key(encrypted_sign, sign_password)?;
-
-        Ok(KeyBundle {
-            encryption_secret,
-            encryption_public: *encryption_public,
-            signing_key,
-            verifying_key: *verifying_key,
-        })
-    }
-
-    #[allow(dead_code)]
-    /// Reconstructs a key bundle from password-protected keys using a single password.
-    ///
-    /// Convenience method for the common case where both keys use the same password.
-    /// For higher security, consider using [`from_protected_keys`] with separate passwords.
-    ///
-    /// # Arguments
-    ///
-    /// * `encryption_public` - X25519 public key
-    /// * `verifying_key` - Ed25519 public key
-    /// * `encrypted_enc` - Password-protected encryption secret
-    /// * `encrypted_sign` - Password-protected signing key
-    /// * `password` - Password for decrypting both keys
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(KeyBundle)` - Fully reconstructed key bundle
-    /// * `Err(CryptoError::DecryptionFailed)` - If password is incorrect
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // Single password for both keys (simpler, less secure)
-    /// let bundle = KeyBundle::from_protected_keys_same_password(
-    ///     &encryption_public,
-    ///     &verifying_key,
-    ///     &encrypted_enc,
-    ///     &encrypted_sign,
-    ///     b"my_strong_password",
-    /// )?;
-    /// ```
-    pub fn from_protected_keys_same_password(
-        encryption_public: &PublicKey,
-        verifying_key: &VerifyingKey,
-        encrypted_enc: &EncryptedEncryptionKey,
-        encrypted_sign: &EncryptedSigningKey,
-        password: &[u8],
-    ) -> Result<Self, CryptoError> {
-        Self::from_protected_keys(
-            encryption_public,
-            verifying_key,
-            encrypted_enc,
-            encrypted_sign,
-            password,
-            password,
-        )
-    }
-
-    /// Returns a 4-byte identifier for the encryption key.
-    ///
-    /// Derives a short, unique identifier from the encryption public key. Useful for
-    /// key selection when multiple keys are available (e.g., "which key encrypted this?").
-    ///
-    /// # Returns
-    ///
-    /// 4-byte key ID derived from the public key
-    ///
-    pub fn encryption_key_id(&self) -> [u8; 4] {
-        derive_encryption_key_id(&self.encryption_public)
-    }
-
-    /// Returns a 4-byte identifier for the signing key.
-    ///
-    /// Derives a short, unique identifier from the verifying key. Useful for
-    /// identifying which key created a signature.
-    ///
-    /// # Returns
-    ///
-    /// 4-byte key ID derived from the public key
-    ///
-    pub fn signing_key_id(&self) -> [u8; 4] {
-        derive_signing_key_id(&self.verifying_key)
-    }
-
     /// Returns both key IDs as hexadecimal strings.
     ///
     /// Convenience method that returns formatted key IDs for both the encryption
@@ -1662,48 +1370,10 @@ impl KeyBundle {
     /// A tuple of `(encryption_key_id, signing_key_id)` as hex strings
     pub fn key_ids_hex(&self) -> (String, String) {
         (
-            format_key_id(&self.encryption_key_id()),
-            format_key_id(&self.signing_key_id()),
+            self.encryption_public.key_id_hex(),
+            self.verifying_key.key_id_hex(),
         )
     }
-}
-
-//
-// Key ID derivation
-//
-
-/// Derive a 4-byte key ID from an X25519 public key
-pub fn derive_encryption_key_id(public_key: &PublicKey) -> [u8; 4] {
-    let bytes = public_key.as_bytes();
-    let mut key_id = [0u8; 4];
-    key_id.copy_from_slice(&bytes[0..4]);
-    key_id
-}
-
-/// Derive a 4-byte key ID from an Ed25519 verifying key
-pub fn derive_signing_key_id(verifying_key: &VerifyingKey) -> [u8; 4] {
-    let bytes = verifying_key.as_bytes();
-    let mut key_id = [0u8; 4];
-    key_id.copy_from_slice(&bytes[0..4]);
-    key_id
-}
-
-/// Format key ID as hex string (e.g., "8f3a2b7c")
-pub fn format_key_id(key_id: &[u8; 4]) -> String {
-    hex::encode(key_id)
-}
-
-#[allow(dead_code)]
-/// Parse key ID from hex string (e.g., "8f3a2b7c")
-pub fn parse_key_id(s: &str) -> Result<[u8; 4], CryptoError> {
-    if s.len() != 8 {
-        return Err(CryptoError::InvalidFormat);
-    }
-
-    let bytes = hex::decode(s).map_err(|_| CryptoError::InvalidFormat)?;
-    let mut key_id = [0u8; 4];
-    key_id.copy_from_slice(&bytes);
-    Ok(key_id)
 }
 
 //
@@ -1775,118 +1445,137 @@ impl Drop for RecoveryCode {
 
 /// Recovery-encrypted key bundle containing both encryption and signing keys.
 ///
-/// Stores both private keys encrypted with a single recovery code. This allows
-/// complete key recovery using only the recovery code, without requiring the
-/// original password(s).
+/// Both private keys are encrypted with AES-256-GCM using the same key, which
+/// is derived from the recovery code and `salt`, but with different nonces.
 ///
-/// # Structure
+/// # Format
 ///
-/// - **key_id** (4 bytes): Identifies which key bundle this belongs to
-/// - **salt** (16 bytes): Shared salt for deriving encryption key from recovery code
-/// - **nonce_enc** (12 bytes): Nonce for encrypting the X25519 secret
-/// - **ciphertext_enc** (48 bytes): Encrypted encryption secret + auth tag
-/// - **nonce_sign** (12 bytes): Nonce for encrypting the Ed25519 key
-/// - **ciphertext_sign** (48 bytes): Encrypted signing key + auth tag
-///
-/// # Encryption Scheme
-///
-/// Both keys are encrypted with the same recovery-code-derived key but different nonces:
-/// 1. Derive 256-bit key from recovery code using the shared salt
-/// 2. Encrypt encryption secret with AES-256-GCM (unique nonce)
-/// 3. Encrypt signing key with AES-256-GCM (different unique nonce)
-///
-/// # Wire Format
-///
-/// Total size when serialized: 136 bytes
+/// One line of text. 25519 bundles use v1, which is base64 of:
 /// ```text
-/// [key_id (4)][salt (16)][nonce_enc (12)][ciphertext_enc (48)][nonce_sign (12)][ciphertext_sign (48)]
+/// [key_id (4)][body]
 /// ```
-///
+/// All other bundles use v2, which is `v2:` followed by base64 of:
+/// ```text
+/// [len (1)][enc_algorithm][len (1)][sign_algorithm][len (1)][key_id (hex)][body]
+/// ```
+/// where body is (lengths are u32 LE):
+/// ```text
+/// [salt (16)][nonce_enc (12)][nonce_sign (12)][len (4)][ciphertext_enc][len (4)][ciphertext_sign]
+/// ```
 pub struct RecoveryEncryptedKeys {
-    /// 4-byte identifier to match this backup with the correct key bundle
-    pub key_id: [u8; 4],
+    pub enc_algorithm: EncryptionAlgorithm,
+    pub sign_algorithm: SigningAlgorithm,
+
+    /// ID (hex) of the encryption key in this backup
+    pub key_id: String,
 
     /// Shared 16-byte salt for deriving the encryption key from recovery code
     pub salt: [u8; 16],
 
-    /// 12-byte nonce for encrypting the X25519 encryption secret
     pub nonce_enc: [u8; 12],
 
-    /// Encrypted X25519 secret (32 bytes) + authentication tag (16 bytes)
+    /// Encryption secret key + authentication tag (16 bytes)
     pub ciphertext_enc: Vec<u8>,
 
-    /// 12-byte nonce for encrypting the Ed25519 signing key
     pub nonce_sign: [u8; 12],
 
-    /// Encrypted Ed25519 signing key (32 bytes) + authentication tag (16 bytes)
+    /// Signing secret key + authentication tag (16 bytes)
     pub ciphertext_sign: Vec<u8>,
 }
 
+/// Prefix cannot be confused with v1 since `:` isn't valid base64.
+const RECOVERY_V2_PREFIX: &str = "v2:";
+
 impl RecoveryEncryptedKeys {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            4 + 16 + 12 + 12 + 4 + self.ciphertext_enc.len() + 4 + self.ciphertext_sign.len(),
-        );
-        out.extend_from_slice(&self.key_id);
+    /// Encode as a line of a recovery file.
+    pub fn encode(&self) -> String {
+        let is_v1 = self.enc_algorithm == EncryptionAlgorithm::X25519
+            && self.sign_algorithm == SigningAlgorithm::Ed25519;
+        let mut out = Vec::new();
+        if is_v1 {
+            out.extend(hex::decode(&self.key_id).expect("key ID is hex"));
+        } else {
+            for field in [
+                self.enc_algorithm.as_str(),
+                self.sign_algorithm.as_str(),
+                self.key_id.as_str(),
+            ] {
+                out.push(field.len() as u8);
+                out.extend_from_slice(field.as_bytes());
+            }
+        }
         out.extend_from_slice(&self.salt);
         out.extend_from_slice(&self.nonce_enc);
         out.extend_from_slice(&self.nonce_sign);
-        // Length-prefix the ciphertexts
-        out.extend_from_slice(&(self.ciphertext_enc.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.ciphertext_enc);
-        out.extend_from_slice(&(self.ciphertext_sign.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.ciphertext_sign);
-        out
+        for ciphertext in [&self.ciphertext_enc, &self.ciphertext_sign] {
+            out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+            out.extend_from_slice(ciphertext);
+        }
+        let encoded = STANDARD.encode(out);
+        if is_v1 {
+            encoded
+        } else {
+            format!("{RECOVERY_V2_PREFIX}{encoded}")
+        }
     }
 
-    pub fn to_base64(&self) -> String {
-        STANDARD.encode(self.to_bytes())
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        if bytes.len() < 4 + 16 + 12 + 12 + 4 + 4 {
-            return Err(CryptoError::InvalidFormat);
+    /// Decode a line of a recovery file (v1 or v2).
+    pub fn decode(line: &str) -> Result<Self, CryptoError> {
+        fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], CryptoError> {
+            let (head, rest) = r.split_at_checked(n).ok_or(CryptoError::InvalidFormat)?;
+            *r = rest;
+            Ok(head)
+        }
+        fn take_array<const N: usize>(r: &mut &[u8]) -> Result<[u8; N], CryptoError> {
+            take(r, N)?
+                .try_into()
+                .map_err(|_| CryptoError::InvalidFormat)
+        }
+        fn take_str(r: &mut &[u8]) -> Result<String, CryptoError> {
+            let [len] = take_array(r)?;
+            String::from_utf8(take(r, len as usize)?.to_vec())
+                .map_err(|_| CryptoError::InvalidFormat)
+        }
+        fn take_ciphertext(r: &mut &[u8]) -> Result<Vec<u8>, CryptoError> {
+            let len = u32::from_le_bytes(take_array(r)?) as usize;
+            Ok(take(r, len)?.to_vec())
         }
 
-        let mut key_id = [0u8; 4];
-        let mut salt = [0u8; 16];
-        let mut nonce_enc = [0u8; 12];
-        let mut nonce_sign = [0u8; 12];
+        let line = line.trim();
+        let v2 = line.strip_prefix(RECOVERY_V2_PREFIX);
+        let bytes = STANDARD
+            .decode(v2.unwrap_or(line))
+            .map_err(|_| CryptoError::InvalidFormat)?;
+        let r = &mut bytes.as_slice();
 
-        key_id.copy_from_slice(&bytes[0..4]);
-        salt.copy_from_slice(&bytes[4..20]);
-        nonce_enc.copy_from_slice(&bytes[20..32]);
-        nonce_sign.copy_from_slice(&bytes[32..44]);
-
-        let enc_len = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
-        if bytes.len() < 48 + enc_len + 4 {
-            return Err(CryptoError::InvalidFormat);
-        }
-        let ciphertext_enc = bytes[48..48 + enc_len].to_vec();
-
-        let sign_offset = 48 + enc_len;
-        let sign_len =
-            u32::from_le_bytes(bytes[sign_offset..sign_offset + 4].try_into().unwrap()) as usize;
-        if bytes.len() < sign_offset + 4 + sign_len {
-            return Err(CryptoError::InvalidFormat);
-        }
-        let ciphertext_sign = bytes[sign_offset + 4..sign_offset + 4 + sign_len].to_vec();
-
+        let (enc_algorithm, sign_algorithm, key_id) = if v2.is_some() {
+            (
+                EncryptionAlgorithm::from_name(&take_str(r)?).ok_or(CryptoError::InvalidFormat)?,
+                SigningAlgorithm::from_name(&take_str(r)?).ok_or(CryptoError::InvalidFormat)?,
+                take_str(r)?,
+            )
+        } else {
+            (
+                EncryptionAlgorithm::X25519,
+                SigningAlgorithm::Ed25519,
+                hex::encode(take(r, 4)?),
+            )
+        };
+        let salt = take_array(r)?;
+        let nonce_enc = take_array(r)?;
+        let nonce_sign = take_array(r)?;
+        let ciphertext_enc = take_ciphertext(r)?;
+        let ciphertext_sign = take_ciphertext(r)?;
         Ok(Self {
+            enc_algorithm,
+            sign_algorithm,
             key_id,
             salt,
             nonce_enc,
-            nonce_sign,
             ciphertext_enc,
+            nonce_sign,
             ciphertext_sign,
         })
-    }
-
-    pub fn from_base64(s: &str) -> Result<Self, CryptoError> {
-        let bytes = STANDARD
-            .decode(s.trim())
-            .map_err(|_| CryptoError::InvalidFormat)?;
-        Self::from_bytes(&bytes)
     }
 }
 
@@ -1945,7 +1634,7 @@ pub fn create_recovery_encrypted_keys(
     let ciphertext_enc = cipher
         .encrypt(
             Nonce::from_slice(&nonce_enc),
-            bundle.encryption_secret.as_bytes().as_ref(),
+            bundle.encryption_secret.to_bytes().as_slice(),
         )
         .map_err(|_| CryptoError::EncryptionFailed)?;
 
@@ -1955,12 +1644,14 @@ pub fn create_recovery_encrypted_keys(
     let ciphertext_sign = cipher
         .encrypt(
             Nonce::from_slice(&nonce_sign),
-            bundle.signing_key.to_bytes().as_ref(),
+            bundle.signing_key.to_bytes().as_slice(),
         )
         .map_err(|_| CryptoError::EncryptionFailed)?;
 
     let encrypted = RecoveryEncryptedKeys {
-        key_id: bundle.encryption_key_id(),
+        enc_algorithm: bundle.encryption_secret.algorithm(),
+        sign_algorithm: bundle.signing_key.algorithm(),
+        key_id: bundle.encryption_public.key_id_hex(),
         salt,
         nonce_enc,
         nonce_sign,
@@ -1991,51 +1682,32 @@ pub fn create_recovery_encrypted_keys(
 pub fn decrypt_with_recovery_code(
     encrypted: &RecoveryEncryptedKeys,
     recovery_code: &RecoveryCode,
-    encryption_public: &PublicKey,
-    verifying_key: &VerifyingKey,
+    encryption_public: &EncryptionPublicKey,
+    verifying_key: &SigningPublicKey,
 ) -> Result<KeyBundle, CryptoError> {
     let derived_key = derive_key_from_recovery_code(recovery_code, &encrypted.salt);
     let cipher =
         Aes256Gcm::new_from_slice(&derived_key).map_err(|_| CryptoError::DecryptionFailed)?;
 
-    // Decrypt encryption secret
-    let enc_plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&encrypted.nonce_enc),
-            encrypted.ciphertext_enc.as_ref(),
-        )
-        .map_err(|_| CryptoError::DecryptionFailed)?;
-
-    if enc_plaintext.len() != 32 {
-        return Err(CryptoError::InvalidKeyLength);
-    }
-    let mut enc_bytes = [0u8; 32];
-    enc_bytes.copy_from_slice(&enc_plaintext);
-    let encryption_secret = StaticSecret::from(enc_bytes);
-
-    // Decrypt signing key
-    let sign_plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&encrypted.nonce_sign),
-            encrypted.ciphertext_sign.as_ref(),
-        )
-        .map_err(|_| CryptoError::DecryptionFailed)?;
-
-    if sign_plaintext.len() != 32 {
-        return Err(CryptoError::InvalidKeyLength);
-    }
-    let mut sign_bytes = [0u8; 32];
-    sign_bytes.copy_from_slice(&sign_plaintext);
-    let signing_key = SigningKey::from_bytes(&sign_bytes);
+    let decrypt = |nonce: &[u8; 12], ciphertext: &[u8]| {
+        cipher
+            .decrypt(Nonce::from_slice(nonce), ciphertext)
+            .map(Zeroizing::new)
+            .map_err(|_| CryptoError::DecryptionFailed)
+    };
+    let encryption_secret = EncryptionSecretKey::from_bytes(
+        encrypted.enc_algorithm,
+        &decrypt(&encrypted.nonce_enc, &encrypted.ciphertext_enc)?,
+    )?;
+    let signing_key = SigningSecretKey::from_bytes(
+        encrypted.sign_algorithm,
+        &decrypt(&encrypted.nonce_sign, &encrypted.ciphertext_sign)?,
+    )?;
 
     // Verify the decrypted keys match the public keys
-    let derived_public = PublicKey::from(&encryption_secret);
-    if derived_public.as_bytes() != encryption_public.as_bytes() {
-        return Err(CryptoError::DecryptionFailed);
-    }
-
-    let derived_verifying = signing_key.verifying_key();
-    if derived_verifying.as_bytes() != verifying_key.as_bytes() {
+    if encryption_secret.public_key() != *encryption_public
+        || signing_key.public_key() != *verifying_key
+    {
         return Err(CryptoError::DecryptionFailed);
     }
 
@@ -2067,8 +1739,8 @@ pub fn decrypt_with_recovery_code(
 pub fn try_recover_from_list(
     encrypted_keys: &[RecoveryEncryptedKeys],
     recovery_code: &RecoveryCode,
-    encryption_public: &PublicKey,
-    verifying_key: &VerifyingKey,
+    encryption_public: &EncryptionPublicKey,
+    verifying_key: &SigningPublicKey,
 ) -> Result<(KeyBundle, usize), CryptoError> {
     for (idx, encrypted) in encrypted_keys.iter().enumerate() {
         match decrypt_with_recovery_code(encrypted, recovery_code, encryption_public, verifying_key)
@@ -2082,7 +1754,7 @@ pub fn try_recover_from_list(
 
 /// Parses a recovery file containing multiple encrypted key backups.
 ///
-/// Reads a text file with one base64-encoded `RecoveryEncryptedKeys` per line.
+/// Reads a text file with one encoded `RecoveryEncryptedKeys` per line.
 /// Lines starting with `#` are treated as comments. Empty lines are ignored.
 ///
 /// # Arguments
@@ -2108,7 +1780,7 @@ pub fn parse_recovery_file(contents: &str) -> Result<Vec<RecoveryEncryptedKeys>,
     contents
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-        .map(|line| RecoveryEncryptedKeys::from_base64(line))
+        .map(|line| RecoveryEncryptedKeys::decode(line))
         .collect()
 }
 
@@ -2181,8 +1853,8 @@ mod tests {
     #[test]
     fn test_key_generation() {
         let bundle = generate_key_bundle();
-        assert_eq!(bundle.encryption_public.as_bytes().len(), 32);
-        assert_eq!(bundle.verifying_key.as_bytes().len(), 32);
+        assert_eq!(bundle.encryption_public.to_bytes().len(), 32);
+        assert_eq!(bundle.verifying_key.to_bytes().len(), 32);
     }
 
     #[test]
@@ -2190,8 +1862,8 @@ mod tests {
         let bob = generate_key_bundle();
 
         let original_key = generate_aes_key();
-        let encrypted = encrypt_aes_key(&original_key, &bob.encryption_public).unwrap();
-        let decrypted = decrypt_aes_key(&encrypted, &bob.encryption_secret).unwrap();
+        let encrypted = bob.encryption_public.wrap_aes_key(&original_key).unwrap();
+        let decrypted = bob.encryption_secret.unwrap_aes_key(&encrypted).unwrap();
 
         assert_eq!(original_key.as_bytes(), decrypted.as_bytes());
     }
@@ -2212,8 +1884,8 @@ mod tests {
         let bundle = generate_key_bundle();
         let data = b"Important message to sign";
 
-        let signature = sign(data, &bundle.signing_key);
-        let result = verify(data, &signature, &bundle.verifying_key);
+        let signature = bundle.signing_key.sign(data);
+        let result = bundle.verifying_key.verify(data, &signature);
 
         assert!(result.is_ok());
     }
@@ -2224,8 +1896,8 @@ mod tests {
         let data = b"Original message";
         let tampered = b"Tampered message";
 
-        let signature = sign(data, &bundle.signing_key);
-        let result = verify(tampered, &signature, &bundle.verifying_key);
+        let signature = bundle.signing_key.sign(data);
+        let result = bundle.verifying_key.verify(tampered, &signature);
 
         assert_eq!(result, Err(CryptoError::SignatureInvalid));
     }
@@ -2239,34 +1911,21 @@ mod tests {
         let plaintext = b"Secret conversation data";
         let aes_key = generate_aes_key();
         let encrypted_content = encrypt_content(plaintext, &aes_key).unwrap();
-        let encrypted_key = encrypt_aes_key(&aes_key, &bob.encryption_public).unwrap();
-        let signature = sign(&encrypted_content.to_bytes(), &alice.signing_key);
+        let encrypted_key = bob.encryption_public.wrap_aes_key(&aes_key).unwrap();
+        let signature = alice.signing_key.sign(&encrypted_content.to_bytes());
 
         // Bob verifies and decrypts
-        verify(
-            &encrypted_content.to_bytes(),
-            &signature,
-            &alice.verifying_key,
-        )
-        .unwrap();
-        let decrypted_key = decrypt_aes_key(&encrypted_key, &bob.encryption_secret).unwrap();
+        alice
+            .verifying_key
+            .verify(&encrypted_content.to_bytes(), &signature)
+            .unwrap();
+        let decrypted_key = bob
+            .encryption_secret
+            .unwrap_aes_key(&encrypted_key)
+            .unwrap();
         let decrypted_content = decrypt_content(&encrypted_content, &decrypted_key).unwrap();
 
         assert_eq!(plaintext.as_slice(), decrypted_content.as_slice());
-    }
-
-    #[test]
-    fn test_key_serialization_roundtrip() {
-        let original = generate_key_bundle();
-        let public = original.export_public();
-        let secret = original.export_secret();
-
-        let restored = KeyBundle::from_exported(&public, &secret).unwrap();
-
-        // Verify restored keys work
-        let data = b"test data";
-        let signature = sign(data, &restored.signing_key);
-        verify(data, &signature, &restored.verifying_key).unwrap();
     }
 
     #[test]
@@ -2278,9 +1937,9 @@ mod tests {
         let decrypted = unprotect_encryption_key(&encrypted, password).unwrap();
 
         // Verify it's the same key by checking public key derivation
-        let original_public = PublicKey::from(&bundle.encryption_secret);
-        let decrypted_public = PublicKey::from(&decrypted);
-        assert_eq!(original_public.as_bytes(), decrypted_public.as_bytes());
+        let original_public = bundle.encryption_secret.public_key();
+        let decrypted_public = decrypted.public_key();
+        assert_eq!(original_public.to_bytes(), decrypted_public.to_bytes());
     }
 
     #[test]
@@ -2311,33 +1970,6 @@ mod tests {
     }
 
     #[test]
-    fn test_different_passwords_per_key() {
-        let bundle = generate_key_bundle();
-        let enc_password = b"encryption-password";
-        let sign_password = b"signing-password";
-
-        let encrypted_enc = bundle
-            .export_encryption_secret_protected(enc_password)
-            .unwrap();
-        let encrypted_sign = bundle.export_signing_key_protected(sign_password).unwrap();
-
-        let restored = KeyBundle::from_protected_keys(
-            &bundle.encryption_public,
-            &bundle.verifying_key,
-            &encrypted_enc,
-            &encrypted_sign,
-            enc_password,
-            sign_password,
-        )
-        .unwrap();
-
-        // Verify restored keys work
-        let data = b"test";
-        let sig = sign(data, &restored.signing_key);
-        verify(data, &sig, &restored.verifying_key).unwrap();
-    }
-
-    #[test]
     fn test_serialization_roundtrip() {
         let bundle = generate_key_bundle();
         let password = b"password";
@@ -2345,62 +1977,9 @@ mod tests {
         let encrypted_enc = protect_encryption_key(&bundle.encryption_secret, password).unwrap();
         let decrypted = unprotect_encryption_key(&encrypted_enc, password).unwrap();
 
-        let original_public = PublicKey::from(&bundle.encryption_secret);
-        let decrypted_public = PublicKey::from(&decrypted);
-        assert_eq!(original_public.as_bytes(), decrypted_public.as_bytes());
-    }
-
-    #[test]
-    fn test_key_id_derivation() {
-        let bundle = generate_key_bundle();
-
-        let enc_id = bundle.encryption_key_id();
-        let sign_id = bundle.signing_key_id();
-
-        assert_eq!(enc_id.len(), 4);
-        assert_eq!(sign_id.len(), 4);
-
-        // Key IDs should be first 4 bytes of public keys
-        assert_eq!(&enc_id, &bundle.encryption_public.as_bytes()[0..4]);
-        assert_eq!(&sign_id, &bundle.verifying_key.as_bytes()[0..4]);
-    }
-
-    #[test]
-    fn test_key_id_formatting() {
-        let key_id = [0x8f, 0x3a, 0x2b, 0x7c];
-        let formatted = format_key_id(&key_id);
-        assert_eq!(formatted, "8f3a2b7c");
-    }
-
-    #[test]
-    fn test_key_id_parsing() {
-        let parsed = parse_key_id("8f3a2b7c").unwrap();
-        assert_eq!(parsed, [0x8f, 0x3a, 0x2b, 0x7c]);
-
-        // Should work without 0x prefix
-        let parsed2 = parse_key_id("8f3a2b7c").unwrap();
-        assert_eq!(parsed2, [0x8f, 0x3a, 0x2b, 0x7c]);
-    }
-
-    #[test]
-    fn test_key_id_roundtrip() {
-        let bundle = generate_key_bundle();
-        let (enc_hex, sign_hex) = bundle.key_ids_hex();
-
-        let enc_parsed = parse_key_id(&enc_hex).unwrap();
-        let sign_parsed = parse_key_id(&sign_hex).unwrap();
-
-        assert_eq!(enc_parsed, bundle.encryption_key_id());
-        assert_eq!(sign_parsed, bundle.signing_key_id());
-    }
-
-    #[test]
-    fn test_public_bundle_key_ids() {
-        let bundle = generate_key_bundle();
-        let public = bundle.export_public();
-
-        assert_eq!(public.encryption_key_id(), bundle.encryption_key_id());
-        assert_eq!(public.signing_key_id(), bundle.signing_key_id());
+        let original_public = bundle.encryption_secret.public_key();
+        let decrypted_public = decrypted.public_key();
+        assert_eq!(original_public.to_bytes(), decrypted_public.to_bytes());
     }
 
     #[test]
@@ -2409,8 +1988,14 @@ mod tests {
         let bundle2 = generate_key_bundle();
 
         // Different keys should have different IDs (with very high probability)
-        assert_ne!(bundle1.encryption_key_id(), bundle2.encryption_key_id());
-        assert_ne!(bundle1.signing_key_id(), bundle2.signing_key_id());
+        assert_ne!(
+            bundle1.encryption_public.key_id_hex(),
+            bundle2.encryption_public.key_id_hex()
+        );
+        assert_ne!(
+            bundle1.verifying_key.key_id_hex(),
+            bundle2.verifying_key.key_id_hex()
+        );
     }
 }
 
@@ -2461,18 +2046,18 @@ mod recovery_tests {
 
         // Verify keys match
         assert_eq!(
-            decrypted.encryption_public.as_bytes(),
-            bundle.encryption_public.as_bytes()
+            decrypted.encryption_public.to_bytes(),
+            bundle.encryption_public.to_bytes()
         );
         assert_eq!(
-            decrypted.verifying_key.as_bytes(),
-            bundle.verifying_key.as_bytes()
+            decrypted.verifying_key.to_bytes(),
+            bundle.verifying_key.to_bytes()
         );
 
         // Verify signing works
         let data = b"test";
-        let sig = sign(data, &decrypted.signing_key);
-        verify(data, &sig, &decrypted.verifying_key).unwrap();
+        let sig = decrypted.signing_key.sign(data);
+        decrypted.verifying_key.verify(data, &sig).unwrap();
     }
 
     #[test]
@@ -2496,8 +2081,8 @@ mod recovery_tests {
         let bundle = generate_key_bundle();
         let (code, encrypted) = create_recovery_encrypted_keys(&bundle).unwrap();
 
-        let base64 = encrypted.to_base64();
-        let parsed = RecoveryEncryptedKeys::from_base64(&base64).unwrap();
+        let base64 = encrypted.encode();
+        let parsed = RecoveryEncryptedKeys::decode(&base64).unwrap();
 
         let decrypted = decrypt_with_recovery_code(
             &parsed,
@@ -2508,8 +2093,8 @@ mod recovery_tests {
         .unwrap();
 
         assert_eq!(
-            decrypted.encryption_public.as_bytes(),
-            bundle.encryption_public.as_bytes()
+            decrypted.encryption_public.to_bytes(),
+            bundle.encryption_public.to_bytes()
         );
     }
 
@@ -2536,8 +2121,8 @@ mod recovery_tests {
 
         assert_eq!(idx, 1);
         assert_eq!(
-            recovered.encryption_public.as_bytes(),
-            bundle.encryption_public.as_bytes()
+            recovered.encryption_public.to_bytes(),
+            bundle.encryption_public.to_bytes()
         );
     }
 
@@ -2549,9 +2134,9 @@ mod recovery_tests {
 
         let file_contents = format!(
             "# Recovery keys for key {}\n{}\n{}\n",
-            format_key_id(&bundle.encryption_key_id()),
-            encrypted1.to_base64(),
-            encrypted2.to_base64()
+            bundle.encryption_public.key_id_hex(),
+            encrypted1.encode(),
+            encrypted2.encode()
         );
 
         let parsed = parse_recovery_file(&file_contents).unwrap();

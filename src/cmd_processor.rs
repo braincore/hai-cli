@@ -6262,16 +6262,8 @@ pub async fn process_cmd(
                 io,
                 "╠══════════════════════════════════════════════════════════════╣"
             );
-            outln!(
-                io,
-                "║ Encryption Key ID: {:8}                                  ║",
-                recovered_enc_id
-            );
-            outln!(
-                io,
-                "║ Signing Key ID:    {:8}                                  ║",
-                recovered_sign_id
-            );
+            outln!(io, "║ Encryption Key ID: {:<41} ║", recovered_enc_id);
+            outln!(io, "║ Signing Key ID:    {:<41} ║", recovered_sign_id);
             outln!(
                 io,
                 "╠══════════════════════════════════════════════════════════════╣"
@@ -7165,12 +7157,13 @@ pub async fn process_cmd(
             };
 
             outln!(io, "Booting bot...");
-            let (key_id, pub_key, _priv_key) = match asset_crypt::get_ed25519_for_ssh_key(
+            let (key_id, pub_key, _priv_key) = match asset_crypt::get_ssh_key(
                 io,
                 asset_blob_cache.clone(),
                 session.asset_keyring.clone(),
                 &api_client,
                 &username,
+                None,
             )
             .await
             {
@@ -7294,26 +7287,19 @@ pub async fn process_cmd(
                 return ProcessCmdResult::loop_next();
             };
 
-            let (_key_id, _pub_key, priv_key) = match asset_crypt::get_ed25519_for_ssh_key(
+            let mut client = match ssh::connect_to_bot(
                 io,
                 asset_blob_cache.clone(),
                 session.asset_keyring.clone(),
                 &api_client,
                 &username,
+                &hostname,
             )
             .await
             {
-                Ok(res) => res,
-                Err(e) => {
-                    errorln!(io, "failed to unlock keyring: {:?}", e);
-                    return ProcessCmdResult::loop_next();
-                }
-            };
-
-            let mut client = match ssh::Session::connect(&hostname, 22, "hai", priv_key).await {
                 Ok(client) => client,
                 Err(e) => {
-                    errorln!(io, "{:?}", e);
+                    errorln!(io, "{}", e);
                     return ProcessCmdResult::loop_next();
                 }
             };
@@ -7347,26 +7333,19 @@ pub async fn process_cmd(
                 return ProcessCmdResult::loop_next();
             };
 
-            let (_key_id, _pub_key, priv_key) = match asset_crypt::get_ed25519_for_ssh_key(
+            let mut client = match ssh::connect_to_bot(
                 io,
                 asset_blob_cache.clone(),
                 session.asset_keyring.clone(),
                 &api_client,
                 &username,
+                &hostname,
             )
             .await
             {
-                Ok(res) => res,
-                Err(e) => {
-                    errorln!(io, "failed to unlock keyring: {:?}", e);
-                    return ProcessCmdResult::loop_next();
-                }
-            };
-
-            let mut client = match ssh::Session::connect(&hostname, 22, "hai", priv_key).await {
                 Ok(client) => client,
                 Err(e) => {
-                    errorln!(io, "{:?}", e);
+                    errorln!(io, "{}", e);
                     return ProcessCmdResult::loop_next();
                 }
             };
@@ -7528,26 +7507,19 @@ pub async fn process_cmd(
                 return ProcessCmdResult::loop_next();
             };
 
-            let (_key_id, _pub_key, priv_key) = match asset_crypt::get_ed25519_for_ssh_key(
+            let mut client = match ssh::connect_to_bot(
                 io,
                 asset_blob_cache.clone(),
                 session.asset_keyring.clone(),
                 &api_client,
                 &username,
+                &hostname,
             )
             .await
             {
-                Ok(res) => res,
-                Err(e) => {
-                    errorln!(io, "failed to unlock keyring: {:?}", e);
-                    return ProcessCmdResult::loop_next();
-                }
-            };
-
-            let mut client = match ssh::Session::connect(&hostname, 22, "hai", priv_key).await {
                 Ok(client) => client,
                 Err(e) => {
-                    errorln!(io, "{:?}", e);
+                    errorln!(io, "{}", e);
                     return ProcessCmdResult::loop_next();
                 }
             };

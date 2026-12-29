@@ -1,4 +1,3 @@
-use ed25519_dalek::SigningKey;
 #[cfg(target_os = "linux")]
 use keyring::{
     credential::{CredentialApi, CredentialBuilderApi},
@@ -8,7 +7,6 @@ use keyring::{
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use x25519_dalek::StaticSecret;
 use zeroize::Zeroizing;
 
 use crate::api::client::HaiClient;
@@ -86,11 +84,11 @@ impl PasswordStore {
 
 /// Unlocked private keys for decrypting per-file AES keys
 pub struct AssetKeyring {
-    /// Map of rec_key_id -> decrypted private key (X25519 secret)
-    unlocked_decrypt_keys: HashMap<String, StaticSecret>,
+    /// Map of rec_key_id -> decrypted private key
+    unlocked_decrypt_keys: HashMap<String, crypt::EncryptionSecretKey>,
 
-    /// Map of rec_key_id -> decrypted private key (ED25519 secret)
-    unlocked_signing_keys: HashMap<String, SigningKey>,
+    /// Map of rec_key_id -> decrypted private key
+    unlocked_signing_keys: HashMap<String, crypt::SigningSecretKey>,
 
     /// Passwords entered or retrieved this session.
     /// Since a user's encryption and signing keys typically share the same
@@ -609,7 +607,7 @@ impl AssetKeyring {
         asset_blob_cache: Arc<AssetBlobCache>,
         api_client: &HaiClient,
         rec_key_id_parts: &asset_crypt::RecipientKeyIdParts,
-    ) -> Result<&StaticSecret, asset_crypt::AssetKeyMaterialDecryptionError> {
+    ) -> Result<&crypt::EncryptionSecretKey, asset_crypt::AssetKeyMaterialDecryptionError> {
         let rec_key_id = rec_key_id_parts.recipient_key_id();
         if !self.unlocked_decrypt_keys.contains_key(&rec_key_id) {
             self.unlock_decrypt_key_with_prompt(io, asset_blob_cache, api_client, rec_key_id_parts)
@@ -627,7 +625,7 @@ impl AssetKeyring {
         asset_blob_cache: Arc<AssetBlobCache>,
         api_client: &HaiClient,
         rec_key_id_parts: &asset_crypt::RecipientKeyIdParts,
-    ) -> Result<&SigningKey, asset_crypt::AssetKeyMaterialDecryptionError> {
+    ) -> Result<&crypt::SigningSecretKey, asset_crypt::AssetKeyMaterialDecryptionError> {
         let rec_key_id = rec_key_id_parts.recipient_key_id();
         if !self.unlocked_signing_keys.contains_key(&rec_key_id) {
             self.unlock_signing_key_with_prompt(io, asset_blob_cache, api_client, rec_key_id_parts)
@@ -766,7 +764,8 @@ const HANDOFF_WITH_NO_SECURE_ENCLAVE: bool = true;
 /// Env var holding the file description number of the keyring handoff pipe.
 pub const KEYRING_FD_ENV_VAR: &str = "HAI_KEYRING_FD";
 
-const HANDOFF_MAGIC: &[u8; 4] = b"HAI!";
+/// Previously "HAI!". Changed so clients w/o P-384 support reject.
+const HANDOFF_MAGIC: &[u8; 4] = b"HAI^";
 
 /// Kept well below the minimum pipe buffer (16 KiB on macOS) so the parent
 /// can write the whole payload before spawning without blocking.
@@ -775,8 +774,8 @@ const HANDOFF_MAX_LEN: usize = 8 * 1024;
 const HANDOFF_CHILD_FD: i32 = 3;
 
 struct InheritedKeys {
-    decrypt: HashMap<String, StaticSecret>,
-    signing: HashMap<String, SigningKey>,
+    decrypt: HashMap<String, crypt::EncryptionSecretKey>,
+    signing: HashMap<String, crypt::SigningSecretKey>,
 }
 
 /// Keys received from the parent, consumed by the first `AssetKeyring::new`.
@@ -792,16 +791,17 @@ impl AssetKeyring {
     /// Serialize unlocked keys. `None` if there's nothing to hand off.
     ///
     /// Format: [magic]
-    /// [dec_count][[id_len][id][secret]]+
-    /// [sign_count][[id_len][id][secret]]+
+    /// [dec_count][[id_len][id][alg_len][alg][secret_len][secret]]+
+    /// [sign_count][[id_len][id][alg_len][alg][secret_len][secret]]+
     fn encode_handoff(&self) -> Option<Zeroizing<Vec<u8>>> {
         if self.unlocked_decrypt_keys.is_empty() && self.unlocked_signing_keys.is_empty() {
             return None;
         }
-        fn put(buf: &mut Vec<u8>, id: &str, secret: &[u8; 32]) {
-            buf.extend_from_slice(&(id.len() as u32).to_le_bytes());
-            buf.extend_from_slice(id.as_bytes());
-            buf.extend_from_slice(secret);
+        fn put(buf: &mut Vec<u8>, id: &str, algorithm: &str, secret: &[u8]) {
+            for field in [id.as_bytes(), algorithm.as_bytes(), secret] {
+                buf.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                buf.extend_from_slice(field);
+            }
         }
         // When using zeroize, preallocate vec size b/c vec growth won't be
         // handled.
@@ -809,11 +809,11 @@ impl AssetKeyring {
         buf.extend_from_slice(HANDOFF_MAGIC);
         buf.extend_from_slice(&(self.unlocked_decrypt_keys.len() as u32).to_le_bytes());
         for (id, k) in &self.unlocked_decrypt_keys {
-            put(&mut buf, id, &Zeroizing::new(k.to_bytes()));
+            put(&mut buf, id, k.algorithm().as_str(), &k.to_bytes());
         }
         buf.extend_from_slice(&(self.unlocked_signing_keys.len() as u32).to_le_bytes());
         for (id, k) in &self.unlocked_signing_keys {
-            put(&mut buf, id, &Zeroizing::new(k.to_bytes()));
+            put(&mut buf, id, k.algorithm().as_str(), &k.to_bytes());
         }
         if buf.len() > HANDOFF_MAX_LEN {
             tracing::debug!("keyring handoff too large ({} bytes), skipping", buf.len());
@@ -835,12 +835,15 @@ fn decode_handoff(bytes: &[u8]) -> Option<InheritedKeys> {
     fn read_u32(r: &mut &[u8]) -> Option<usize> {
         Some(u32::from_le_bytes(take(r, 4)?.try_into().ok()?) as usize)
     }
-    fn entry(r: &mut &[u8]) -> Option<(String, Zeroizing<[u8; 32]>)> {
+    fn field<'a>(r: &mut &'a [u8]) -> Option<&'a [u8]> {
         let n = read_u32(r)?;
-        let id = std::str::from_utf8(take(r, n)?).ok()?.to_string();
-        let mut s = Zeroizing::new([0u8; 32]);
-        s.copy_from_slice(take(r, 32)?);
-        Some((id, s))
+        take(r, n)
+    }
+    /// Returns (id, algorithm, secret)
+    fn entry<'a>(r: &mut &'a [u8]) -> Option<(String, &'a str, &'a [u8])> {
+        let id = std::str::from_utf8(field(r)?).ok()?.to_string();
+        let algorithm = std::str::from_utf8(field(r)?).ok()?;
+        Some((id, algorithm, field(r)?))
     }
 
     let mut r = bytes.strip_prefix(HANDOFF_MAGIC)?;
@@ -849,12 +852,16 @@ fn decode_handoff(bytes: &[u8]) -> Option<InheritedKeys> {
         signing: HashMap::new(),
     };
     for _ in 0..read_u32(&mut r)? {
-        let (id, s) = entry(&mut r)?;
-        keys.decrypt.insert(id, StaticSecret::from(*s));
+        let (id, algorithm, secret) = entry(&mut r)?;
+        let algorithm = crypt::EncryptionAlgorithm::from_name(algorithm)?;
+        let secret = crypt::EncryptionSecretKey::from_bytes(algorithm, secret).ok()?;
+        keys.decrypt.insert(id, secret);
     }
     for _ in 0..read_u32(&mut r)? {
-        let (id, s) = entry(&mut r)?;
-        keys.signing.insert(id, SigningKey::from_bytes(&s));
+        let (id, algorithm, secret) = entry(&mut r)?;
+        let algorithm = crypt::SigningAlgorithm::from_name(algorithm)?;
+        let secret = crypt::SigningSecretKey::from_bytes(algorithm, secret).ok()?;
+        keys.signing.insert(id, secret);
     }
     r.is_empty().then_some(keys)
 }
@@ -1051,14 +1058,33 @@ mod tests {
     #[test]
     fn test_handoff_roundtrip() {
         let mut kr = AssetKeyring::new(false);
-        kr.unlocked_decrypt_keys
-            .insert("u:ken:k1".into(), StaticSecret::from([7u8; 32]));
-        kr.unlocked_signing_keys
-            .insert("u:ken:k1".into(), SigningKey::from_bytes(&[9u8; 32]));
+        for (id, enc_alg, sign_alg) in [
+            (
+                "u:ken:k1",
+                crypt::EncryptionAlgorithm::X25519,
+                crypt::SigningAlgorithm::Ed25519,
+            ),
+            (
+                "u:ken:k2",
+                crypt::EncryptionAlgorithm::EcdhP384,
+                crypt::SigningAlgorithm::EcdsaP384,
+            ),
+        ] {
+            let bundle = crypt::generate_key_bundle_for(enc_alg, sign_alg);
+            kr.unlocked_decrypt_keys
+                .insert(id.into(), bundle.encryption_secret);
+            kr.unlocked_signing_keys
+                .insert(id.into(), bundle.signing_key);
+        }
         let bytes = kr.encode_handoff().expect("payload");
         let keys = decode_handoff(&bytes).expect("decode");
-        assert_eq!(keys.decrypt["u:ken:k1"].to_bytes(), [7u8; 32]);
-        assert_eq!(keys.signing["u:ken:k1"].to_bytes(), [9u8; 32]);
+        assert_eq!((keys.decrypt.len(), keys.signing.len()), (2, 2));
+        for (id, key) in &kr.unlocked_decrypt_keys {
+            assert_eq!(keys.decrypt[id].public_key(), key.public_key());
+        }
+        for (id, key) in &kr.unlocked_signing_keys {
+            assert_eq!(keys.signing[id].public_key(), key.public_key());
+        }
         // Truncated / trailing garbage is rejected.
         assert!(decode_handoff(&bytes[..bytes.len() - 1]).is_none());
         let mut extra = bytes.to_vec();

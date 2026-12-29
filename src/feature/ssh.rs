@@ -7,9 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-use crate::io::{Answer, Io, Query};
+use crate::api::client::HaiClient;
+use crate::asset_cache::AssetBlobCache;
+use crate::feature::asset_crypt;
+use crate::feature::asset_keyring::AssetKeyring;
+use crate::{
+    io::{Answer, Io, Query},
+    warnln,
+};
 
 // --
 
@@ -95,32 +103,34 @@ pub struct Session {
 }
 
 impl Session {
-    pub async fn connect(
-        host: &str,
-        port: u16,
+    /// Connect without authenticating.
+    ///
+    /// Allows for trying multiple keys with `try_key`.
+    async fn open(host: &str, port: u16) -> Result<Self, Box<dyn std::error::Error>> {
+        let config = Arc::new(client::Config::default());
+        let handle = client::connect(config, (host, port), Client).await?;
+        Ok(Self { handle })
+    }
+
+    /// Attempt to authenticate with a key.
+    ///
+    /// Returns false if server rejects it. Connection remains open for trying
+    /// another key.
+    async fn try_key(
+        &mut self,
         user: &str,
         ssh_signing_key: Zeroizing<String>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let config = Arc::new(client::Config::default());
-        let mut session = client::connect(config, (host, port), Client).await?;
-
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let ssh_private_key = PrivateKey::from_openssh(ssh_signing_key)?;
-
-        let auth_res = session
+        let rsa_hash = self.handle.best_supported_rsa_hash().await?.flatten();
+        let auth_res = self
+            .handle
             .authenticate_publickey(
                 user,
-                PrivateKeyWithHashAlg::new(
-                    Arc::new(ssh_private_key),
-                    session.best_supported_rsa_hash().await?.flatten(),
-                ),
+                PrivateKeyWithHashAlg::new(Arc::new(ssh_private_key), rsa_hash),
             )
             .await?;
-
-        if !auth_res.success() {
-            return Err("authentication failed".into());
-        }
-
-        Ok(Self { handle: session })
+        Ok(auth_res.success())
     }
 
     async fn sftp_session(&mut self) -> Result<SftpSession, Box<dyn std::error::Error>> {
@@ -527,6 +537,98 @@ impl Session {
             .await?;
         Ok(())
     }
+}
+
+// --
+
+//
+// Bot helpers
+//
+
+const BOT_SSH_PORT: u16 = 22;
+const BOT_SSH_USER: &str = "hai";
+
+/// OpenSSH servers disconnect after 6 failed attempts by default.
+const MAX_KEYS_TRIED: usize = 5;
+
+/// Connect to the user's bot over SSH.
+///
+/// A bot is set up to trust the user's current key at time of boot. If the
+/// user's key has been rotated since, multiple keys will need to be tried
+/// starting from the current.
+///
+/// Keys are unlocked on-demand.
+pub async fn connect_to_bot(
+    io: &Io,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    asset_keyring: Arc<Mutex<AssetKeyring>>,
+    api_client: &HaiClient,
+    username: &str,
+    hostname: &str,
+) -> Result<Session, String> {
+    let (current_key_id, _, private_key) = asset_crypt::get_ssh_key(
+        io,
+        asset_blob_cache.clone(),
+        asset_keyring.clone(),
+        api_client,
+        username,
+        None,
+    )
+    .await
+    .map_err(|e| format!("failed to unlock keyring: {:?}", e))?;
+
+    let mut session = Session::open(hostname, BOT_SSH_PORT)
+        .await
+        .map_err(|e| format!("failed to connect: {}", e))?;
+    if session
+        .try_key(BOT_SSH_USER, private_key)
+        .await
+        .map_err(|e| format!("failed to authenticate: {}", e))?
+    {
+        return Ok(session);
+    }
+
+    let other_key_ids = asset_crypt::list_other_signing_key_ids(api_client, &current_key_id)
+        .await
+        .map_err(|e| format!("key rejected and failed to list other keys: {}", e))?;
+    if !other_key_ids.is_empty() {
+        warnln!(
+            io,
+            "Bot rejected signing key {}. Trying previous keys...",
+            current_key_id
+        );
+    }
+    for key_id in other_key_ids.iter().take(MAX_KEYS_TRIED - 1) {
+        let private_key = match asset_crypt::get_ssh_key(
+            io,
+            asset_blob_cache.clone(),
+            asset_keyring.clone(),
+            api_client,
+            username,
+            Some(key_id),
+        )
+        .await
+        {
+            Ok((_, _, private_key)) => private_key,
+            Err(e) => {
+                warnln!(io, "Skipping key {}: {:?}", key_id, e);
+                continue;
+            }
+        };
+        if session
+            .try_key(BOT_SSH_USER, private_key)
+            .await
+            .map_err(|e| format!("failed to authenticate: {}", e))?
+        {
+            warnln!(
+                io,
+                "Connected with previous key {}. To switch the bot to your current key, run /bot-shutdown and then /bot-boot.",
+                key_id
+            );
+            return Ok(session);
+        }
+    }
+    Err("authentication failed".to_string())
 }
 
 /// How long output must be quiet on a partial line before it's treated as a

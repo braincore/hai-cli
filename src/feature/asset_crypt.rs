@@ -1,10 +1,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use p384::elliptic_curve::sec1::ToEncodedPoint;
 use ssh_key::{LineEnding, PrivateKey};
 use std::{fmt::Debug, sync::Arc};
 use tokio::sync::Mutex;
-use x25519_dalek::PublicKey;
 use zeroize::Zeroizing;
 
 use crate::asset_cache::AssetBlobCache;
@@ -396,7 +395,8 @@ pub async fn asset_crypt_setup(
     // Moreover, we store both a named version (with key ID) and a
     // canonical version (without key ID) for convenient look ups.
     //
-    let public_bundle = keys.export_public();
+    let enc_pub_bytes = keys.encryption_public.to_bytes();
+    let sign_pub_bytes = keys.verifying_key.to_bytes();
     let encrypted_encryption_bundle = keys.export_encryption_secret_protected(&password).unwrap();
     let encrypted_signing_bundle = keys.export_signing_key_protected(&password).unwrap();
 
@@ -427,14 +427,14 @@ pub async fn asset_crypt_setup(
         io,
         &api_client,
         format!("/{username}/.keys/enc_{enc_key_id}.pub"),
-        &public_bundle.encryption_public,
+        &enc_pub_bytes,
     )
     .await?;
     put_crypt_asset(
         io,
         &api_client,
         format!("/{username}/.keys/sign_{sign_key_id}.pub"),
-        &public_bundle.verifying_key,
+        &sign_pub_bytes,
     )
     .await?;
 
@@ -443,14 +443,14 @@ pub async fn asset_crypt_setup(
         io,
         &api_client,
         format!("/{username}/.keys/enc.pub"),
-        &public_bundle.encryption_public,
+        &enc_pub_bytes,
     )
     .await?;
     put_crypt_asset(
         io,
         &api_client,
         format!("/{username}/.keys/sign.pub"),
-        &public_bundle.verifying_key,
+        &sign_pub_bytes,
     )
     .await?;
 
@@ -480,7 +480,7 @@ pub async fn asset_crypt_setup(
         enc_key_id,
         sign_key_id,
         ts,
-        recovery_encrypted_keys.to_base64()
+        recovery_encrypted_keys.encode()
     );
 
     put_crypt_asset(
@@ -519,7 +519,7 @@ pub async fn asset_crypt_setup(
     //
     let enc_pub_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": crypt::EncryptionAlgorithm::X25519.as_str(),
+        "algorithm": keys.encryption_public.algorithm().as_str(),
         "key_id": enc_key_id,
     })
     .to_string();
@@ -541,7 +541,7 @@ pub async fn asset_crypt_setup(
 
     let sign_pub_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": crypt::SigningAlgorithm::Ed25519.as_str(),
+        "algorithm": keys.verifying_key.algorithm().as_str(),
         "key_id": sign_key_id,
     })
     .to_string();
@@ -562,7 +562,7 @@ pub async fn asset_crypt_setup(
 
     let enc_key_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": crypt::EncryptionAlgorithm::X25519.as_str(),
+        "algorithm": keys.encryption_public.algorithm().as_str(),
         "kdf": "argon2id",
         "key_id": enc_key_id,
     })
@@ -577,7 +577,7 @@ pub async fn asset_crypt_setup(
 
     let sign_key_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": crypt::SigningAlgorithm::Ed25519.as_str(),
+        "algorithm": keys.verifying_key.algorithm().as_str(),
         "kdf": "argon2id",
         "key_id": sign_key_id,
     })
@@ -595,7 +595,9 @@ pub async fn asset_crypt_setup(
     //
     let recovery_md = serde_json::json!({
         "created_at": ts,
+        "enc_algorithm": keys.encryption_public.algorithm().as_str(),
         "enc_key_id": enc_key_id,
+        "sign_algorithm": keys.verifying_key.algorithm().as_str(),
         "sign_key_id": sign_key_id,
         "kdf": "argon2id",
         "type": "recovery",
@@ -620,7 +622,7 @@ pub async fn asset_crypt_setup(
 /// # When to Use
 /// * To encrypt an AES symmetric key for a user.
 pub struct EncryptKeyInfo {
-    pub enc_key: PublicKey,
+    pub enc_key: crypt::EncryptionPublicKey,
 
     /// The ID of the encryption key, which can be used for look up in their
     /// private asset filesystem tree.
@@ -648,7 +650,7 @@ impl EncryptKeyInfo {
 /// Container for a user's public verifying key.
 pub struct VerifyingKeyInfo {
     #[allow(dead_code)]
-    pub verify_key: VerifyingKey,
+    pub verify_key: crypt::SigningPublicKey,
 
     /// The ID of the signing key, which can be used for look up in their
     /// private asset filesystem tree.
@@ -781,7 +783,7 @@ pub async fn get_encryption_key(
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
         Ok((key_contents, key_id, md_json, _entry)) => {
             let recipient_pub = parse_encryption_public_key(&key_contents, &md_json)?;
-            if crypt::format_key_id(&crypt::derive_encryption_key_id(&recipient_pub)) == key_id {
+            if recipient_pub.key_id_hex() == key_id {
                 Ok(Some(EncryptKeyInfo {
                     enc_key: recipient_pub,
                     enc_key_id: key_id,
@@ -825,7 +827,7 @@ pub async fn get_verifying_key(
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
         Ok((key_contents, key_id, md_json, _entry)) => {
             let verifying_key = parse_verifying_key(&key_contents, &md_json)?;
-            if crypt::format_key_id(&crypt::derive_signing_key_id(&verifying_key)) == key_id {
+            if verifying_key.key_id_hex() == key_id {
                 Ok(Some(VerifyingKeyInfo {
                     verify_key: verifying_key,
                     verify_key_id: key_id,
@@ -864,9 +866,12 @@ pub struct LockedAssetKeyMaterial {
 impl LockedAssetKeyMaterial {
     /// Create from an EncryptKeyInfo by encrypting the given AES key.
     pub fn new(enc_key_info: EncryptKeyInfo, aes_key: &crypt::AesKey) -> Result<Self, String> {
-        let enc_aes_key_hex = crypt::encrypt_aes_key(aes_key, &enc_key_info.enc_key)
-            .map_err(|e| format!("Failed to encrypt AES key: {}", e))?
-            .to_hex();
+        let enc_aes_key_hex = hex::encode(
+            enc_key_info
+                .enc_key
+                .wrap_aes_key(aes_key)
+                .map_err(|e| format!("Failed to encrypt AES key: {}", e))?,
+        );
         Ok(Self {
             enc_key_id: enc_key_info.enc_key_id.clone(),
             enc_aes_key: enc_aes_key_hex,
@@ -940,9 +945,12 @@ impl AssetKeyMaterial {
         let aes_key = crypt::generate_aes_key();
 
         // Create writer's unlocked AKM
-        let enc_aes_key = crypt::encrypt_aes_key(&aes_key, &writer_enc_key.enc_key)
-            .map_err(|e| format!("Failed to encrypt AES key for writer: {}", e))?
-            .to_hex();
+        let enc_aes_key = hex::encode(
+            writer_enc_key
+                .enc_key
+                .wrap_aes_key(&aes_key)
+                .map_err(|e| format!("Failed to encrypt AES key for writer: {}", e))?,
+        );
         let writer_akm = UnlockedAssetKeyMaterial {
             enc_key_info: writer_enc_key,
             sym_key_info: SymmetricKeyInfo {
@@ -1133,12 +1141,10 @@ pub async fn get_encrypted_decryption_key(
     };
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
         Ok((key_contents, _key_id, md_json, _entry)) => {
-            match encryption_algorithm_from_metadata(&md_json)? {
-                crypt::EncryptionAlgorithm::X25519 => Ok(Some(
-                    crypt::EncryptedEncryptionKey::from_bytes(&key_contents)
-                        .map_err(|e| format!("failed to parse encryption key: {}", e))?,
-                )),
-            }
+            let algorithm = encryption_algorithm_from_metadata(&md_json)?;
+            crypt::EncryptedEncryptionKey::from_bytes(algorithm, &key_contents)
+                .map(Some)
+                .map_err(|e| format!("failed to parse encryption key: {}", e))
         }
         Err(e) => match e {
             GetKeyError::NoKey => Ok(None),
@@ -1171,12 +1177,10 @@ pub async fn get_encrypted_signing_key(
     };
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
         Ok((key_contents, _key_id, md_json, _entry)) => {
-            match signing_algorithm_from_metadata(&md_json)? {
-                crypt::SigningAlgorithm::Ed25519 => Ok(Some(
-                    crypt::EncryptedSigningKey::from_bytes(&key_contents)
-                        .map_err(|e| format!("failed to parse signing key: {}", e))?,
-                )),
-            }
+            let algorithm = signing_algorithm_from_metadata(&md_json)?;
+            crypt::EncryptedSigningKey::from_bytes(algorithm, &key_contents)
+                .map(Some)
+                .map_err(|e| format!("failed to parse signing key: {}", e))
         }
         Err(e) => match e {
             GetKeyError::NoKey => Ok(None),
@@ -1220,29 +1224,20 @@ fn parse_key_metadata(md_contents: Option<&[u8]>) -> Result<serde_json::Value, S
 fn parse_encryption_public_key(
     key_contents: &[u8],
     md_json: &serde_json::Value,
-) -> Result<PublicKey, String> {
-    match encryption_algorithm_from_metadata(md_json)? {
-        crypt::EncryptionAlgorithm::X25519 => {
-            let bytes = <[u8; 32]>::try_from(key_contents)
-                .map_err(|_| "invalid X25519 public key length".to_string())?;
-            Ok(PublicKey::from(bytes))
-        }
-    }
+) -> Result<crypt::EncryptionPublicKey, String> {
+    let algorithm = encryption_algorithm_from_metadata(md_json)?;
+    crypt::EncryptionPublicKey::from_bytes(algorithm, key_contents)
+        .map_err(|e| format!("invalid {} public key: {}", algorithm.as_str(), e))
 }
 
 /// Parse a public verifying key according to its metadata's `algorithm`.
 fn parse_verifying_key(
     key_contents: &[u8],
     md_json: &serde_json::Value,
-) -> Result<VerifyingKey, String> {
-    match signing_algorithm_from_metadata(md_json)? {
-        crypt::SigningAlgorithm::Ed25519 => {
-            let bytes = <[u8; 32]>::try_from(key_contents)
-                .map_err(|_| "invalid Ed25519 public key length".to_string())?;
-            VerifyingKey::from_bytes(&bytes)
-                .map_err(|e| format!("invalid Ed25519 public key: {}", e))
-        }
-    }
+) -> Result<crypt::SigningPublicKey, String> {
+    let algorithm = signing_algorithm_from_metadata(md_json)?;
+    crypt::SigningPublicKey::from_bytes(algorithm, key_contents)
+        .map_err(|e| format!("invalid {} public key: {}", algorithm.as_str(), e))
 }
 
 pub enum GetKeyError {
@@ -1460,8 +1455,15 @@ pub async fn get_symmetric_key_ez(
             ));
         }
     };
-    let enc_aes_key = crypt::EncryptedAesKey::from_hex(&rec_key_info.enc_aes_key_hex).unwrap();
-    let aes_key = crypt::decrypt_aes_key(&enc_aes_key, &secret).unwrap();
+    let aes_key = hex::decode(&rec_key_info.enc_aes_key_hex)
+        .map_err(|_| crypt::CryptoError::InvalidFormat)
+        .and_then(|wrapped| secret.unwrap_aes_key(&wrapped))
+        .map_err(|e| {
+            AssetKeyMaterialDecryptionError::DecryptionKeyError(format!(
+                "cannot unwrap AES key: {}",
+                e
+            ))
+        })?;
     Ok(SymmetricKeyInfo {
         aes_key,
         enc_aes_key: rec_key_info.enc_aes_key_hex.to_string(),
@@ -2302,14 +2304,14 @@ pub enum SignMessageError {
 /// # Returns
 /// (signer_key_id, signature)
 /// where `signer_key_id` is `u:<username>:<key_id>``
-pub async fn sign_message_using_ed25519_key(
+pub async fn sign_message(
     io: &Io,
     asset_blob_cache: Arc<AssetBlobCache>,
     asset_keyring: Arc<Mutex<AssetKeyring>>,
     api_client: &HaiClient,
     username: &str,
     message: &[u8],
-) -> Result<(String, [u8; 64]), SignMessageError> {
+) -> Result<(String, Vec<u8>), SignMessageError> {
     // Fetch signing public key
     let verifying_key_asset_name = format!("/{username}/.keys/sign.pub");
     let (verifying_key_pub_data, verifying_key_md) =
@@ -2339,7 +2341,7 @@ pub async fn sign_message_using_ed25519_key(
     let verifying_key = parse_key_metadata(verifying_key_md.as_deref())
         .and_then(|md_json| parse_verifying_key(&verifying_key_pub_data, &md_json))
         .map_err(|_e| SignMessageError::InvalidKey)?;
-    let signing_key_id = crypt::format_key_id(&crypt::derive_signing_key_id(&verifying_key));
+    let signing_key_id = verifying_key.key_id_hex();
 
     let mut asset_keyring_locked = asset_keyring.lock().await;
     let signing_key = match asset_keyring_locked
@@ -2360,10 +2362,7 @@ pub async fn sign_message_using_ed25519_key(
             return Err(SignMessageError::BadPassword);
         }
     };
-    let signature = signing_key.sign(message);
-    let digest: [u8; 64] = signature.to_bytes();
-
-    Ok((signing_key_id, digest))
+    Ok((signing_key_id, signing_key.sign(message)))
 }
 
 pub enum VerifySignatureError {
@@ -2372,12 +2371,12 @@ pub enum VerifySignatureError {
     InvalidKey,
 }
 
-pub async fn verify_signature_using_ed25519_key(
+pub async fn verify_signature(
     asset_blob_cache: Arc<AssetBlobCache>,
     api_client: &HaiClient,
     signer_key_id: &str,
     message: &[u8],
-    signature_bytes: &[u8; 64],
+    signature_bytes: &[u8],
 ) -> Result<bool, VerifySignatureError> {
     // Fetch signing public key
     let (username, signing_key_id) =
@@ -2410,8 +2409,7 @@ pub async fn verify_signature_using_ed25519_key(
     let verifying_key = parse_key_metadata(verifying_key_md.as_deref())
         .and_then(|md_json| parse_verifying_key(&verifying_key_pub_data, &md_json))
         .map_err(|_e| VerifySignatureError::InvalidKey)?;
-    let signature = Signature::from_bytes(&signature_bytes);
-    Ok(verifying_key.verify(message, &signature).is_ok())
+    Ok(verifying_key.verify(message, signature_bytes).is_ok())
 }
 
 /// Parse "u:username:key_id" format into (username, key_id)
@@ -2450,17 +2448,23 @@ impl Debug for SshKeyGenerationError {
 /// Gets signing/verifying key and formats it for use as SSH public/private
 /// keys.
 ///
+/// Uses the current key unless `key_id` is set.
+///
 /// # Returns
 /// A tuple containing the key ID, base64 public key, and base64 private key.
-pub async fn get_ed25519_for_ssh_key(
+pub async fn get_ssh_key(
     io: &Io,
     asset_blob_cache: Arc<AssetBlobCache>,
     asset_keyring: Arc<Mutex<AssetKeyring>>,
     api_client: &HaiClient,
     username: &str,
+    key_id: Option<&str>,
 ) -> Result<(String, String, zeroize::Zeroizing<String>), SshKeyGenerationError> {
     // Fetch signing public key
-    let verifying_key_asset_name = format!("/{username}/.keys/sign.pub");
+    let verifying_key_asset_name = match key_id {
+        Some(key_id) => format!("/{username}/.keys/sign_{key_id}.pub"),
+        None => format!("/{username}/.keys/sign.pub"),
+    };
     let (verifying_key_pub_data, verifying_key_md) = match asset_reader::get_asset_and_metadata(
         asset_blob_cache.clone(),
         &api_client,
@@ -2487,8 +2491,8 @@ pub async fn get_ed25519_for_ssh_key(
     let verifying_key = parse_key_metadata(verifying_key_md.as_deref())
         .and_then(|md_json| parse_verifying_key(&verifying_key_pub_data, &md_json))
         .map_err(|_e| SshKeyGenerationError::InvalidKey)?;
-    let signing_key_id = crypt::format_key_id(&crypt::derive_signing_key_id(&verifying_key));
-    let ssh_public_key = to_ssh_authorized_key(verifying_key.as_bytes(), "test");
+    let signing_key_id = verifying_key.key_id_hex();
+    let ssh_public_key = to_ssh_authorized_key(&verifying_key, "test");
 
     let mut asset_keyring_locked = asset_keyring.lock().await;
     let signing_key = match asset_keyring_locked
@@ -2520,44 +2524,93 @@ pub async fn get_ed25519_for_ssh_key(
     Ok((signing_key_id, ssh_public_key, ssh_private_key))
 }
 
-/// Convert an Ed25519 public key to OpenSSH authorized_keys format.
-pub fn to_ssh_authorized_key(ed25519_pubkey: &[u8; 32], comment: &str) -> String {
-    // SSH wire format for Ed25519:
-    // 4 bytes: length of key type string (11)
-    // 11 bytes: "ssh-ed25519"
-    // 4 bytes: length of public key (32)
-    // 32 bytes: the public key
+/// List a user's signing key IDs sans `current_key_id`.
+///
+/// Ordered by sequence ID desc (most recently modified first).
+pub async fn list_other_signing_key_ids(
+    api_client: &HaiClient,
+    current_key_id: &str,
+) -> Result<Vec<String>, String> {
+    use crate::api::types::asset::{AssetEntryListArg, AssetEntryListNextArg, EntryListOrder};
 
-    let key_type = b"ssh-ed25519";
-    let mut blob = Vec::with_capacity(4 + key_type.len() + 4 + 32);
-
-    // Key type length + key type
-    blob.extend_from_slice(&(key_type.len() as u32).to_be_bytes());
-    blob.extend_from_slice(key_type);
-
-    // Public key length + public key
-    blob.extend_from_slice(&(32u32).to_be_bytes());
-    blob.extend_from_slice(ed25519_pubkey);
-
-    format!("ssh-ed25519 {} {}", STANDARD.encode(&blob), comment)
+    let mut res = api_client
+        .asset_entry_list(AssetEntryListArg {
+            prefix: Some(".keys/".to_string()),
+            limit: 200,
+            order: EntryListOrder::Asc,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut keys = Vec::new();
+    loop {
+        for entry in &res.entries {
+            if let Some(key_id) = entry
+                .name
+                .strip_prefix(".keys/sign_")
+                .and_then(|rest| rest.strip_suffix(".key"))
+                && key_id != current_key_id
+            {
+                keys.push((entry.seq_id, key_id.to_string()));
+            }
+        }
+        if !res.has_more {
+            break;
+        }
+        res = api_client
+            .asset_entry_list_next(AssetEntryListNextArg {
+                cursor: res.cursor,
+                limit: 200,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    keys.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(keys.into_iter().map(|(_, key_id)| key_id).collect())
 }
 
-/// Convert an Ed25519 private key to OpenSSH format.
+/// Convert a public signing key to OpenSSH authorized_keys format.
+pub fn to_ssh_authorized_key(public_key: &crypt::SigningPublicKey, comment: &str) -> String {
+    // SSH wire format is a series of fields, each with a 4-byte BE length:
+    // - Ed25519 (RFC 8709): key type, public key
+    // - ECDSA (RFC 5656): key type, curve name, uncompressed point
+    let (key_type, fields) = match public_key {
+        crypt::SigningPublicKey::Ed25519(key) => ("ssh-ed25519", vec![key.as_bytes().to_vec()]),
+        crypt::SigningPublicKey::EcdsaP384(key) => (
+            "ecdsa-sha2-nistp384",
+            vec![
+                b"nistp384".to_vec(),
+                key.to_encoded_point(false).as_bytes().to_vec(),
+            ],
+        ),
+    };
+    let mut blob = Vec::new();
+    for field in std::iter::once(key_type.as_bytes()).chain(fields.iter().map(|f| f.as_slice())) {
+        blob.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        blob.extend_from_slice(field);
+    }
+    format!("{} {} {}", key_type, STANDARD.encode(&blob), comment)
+}
+
+/// Convert a private signing key to OpenSSH format.
 pub fn to_openssh_private_key(
-    signing_key: &SigningKey,
+    signing_key: &crypt::SigningSecretKey,
 ) -> Result<Zeroizing<String>, ssh_key::Error> {
-    // Build the Ed25519 keypair for ssh-key crate
-    let secret_bytes = signing_key.to_bytes();
-    let public_bytes = signing_key.verifying_key().to_bytes();
+    use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData};
 
-    // Combine into 64-byte keypair (secret || public) that ssh-key expects
-    let mut keypair_bytes = [0u8; 64];
-    keypair_bytes[..32].copy_from_slice(&secret_bytes);
-    keypair_bytes[32..].copy_from_slice(&public_bytes);
-
-    let ed25519_keypair = ssh_key::private::Ed25519Keypair::from_bytes(&keypair_bytes)?;
-    let ssh_private = PrivateKey::from(ed25519_keypair);
-
+    let ssh_private = match signing_key {
+        crypt::SigningSecretKey::Ed25519(key) => {
+            // 64-byte keypair (secret || public)
+            let keypair_bytes = Zeroizing::new(key.to_keypair_bytes());
+            PrivateKey::from(Ed25519Keypair::from_bytes(&keypair_bytes)?)
+        }
+        crypt::SigningSecretKey::EcdsaP384(key) => PrivateKey::new(
+            KeypairData::Ecdsa(EcdsaKeypair::NistP384 {
+                public: key.public_key().to_encoded_point(false),
+                private: key.clone().into(),
+            }),
+            "",
+        )?,
+    };
     ssh_private.to_openssh(LineEnding::LF)
 }
 
