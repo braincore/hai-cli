@@ -229,29 +229,6 @@ pub async fn asset_blob_cache_get_asset_contents(
 }
 
 /// If `access` is None, no access checks are performed.
-pub async fn get_asset(
-    asset_blob_cache: Arc<AssetBlobCache>,
-    api_client: &HaiClient,
-    asset_name: &str,
-    bad_name_ok: bool,
-    access: Option<&[&Perm]>,
-) -> Result<(Vec<u8>, AssetEntry), GetAssetError> {
-    let asset_entry = get_asset_entry_checked(api_client, asset_name, bad_name_ok, access, false)
-        .await?
-        .entry;
-    if let Some(data_url) = asset_entry.asset.url.as_ref()
-        && let Some(hash) = asset_entry.asset.hash.as_ref()
-    {
-        let data_contents =
-            asset_blob_cache_get_asset_contents(asset_blob_cache, api_client, data_url, hash)
-                .await?;
-        Ok((data_contents, asset_entry))
-    } else {
-        Err(GetAssetError::BadName)
-    }
-}
-
-/// If `access` is None, no access checks are performed.
 pub async fn get_asset_using_cache(
     asset_blob_cache: Arc<AssetBlobCache>,
     api_client: &HaiClient,
@@ -289,6 +266,47 @@ pub async fn get_asset_using_cache(
     } else {
         Err(GetAssetError::BadName)
     }
+}
+
+/// Like `get_asset_using_cache`, but also returns the metadata contents.
+///
+/// Data and metadata come from the same (possibly cached) entry.
+///
+/// If `access` is None, no access checks are performed.
+pub async fn get_asset_and_metadata_using_cache(
+    asset_blob_cache: Arc<AssetBlobCache>,
+    api_client: &HaiClient,
+    asset_name: &str,
+    bad_name_ok: bool,
+    access: Option<&[&Perm]>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>, AssetEntry), GetAssetError> {
+    let (data_contents, asset_entry) = get_asset_using_cache(
+        asset_blob_cache.clone(),
+        api_client,
+        asset_name,
+        bad_name_ok,
+        access,
+    )
+    .await?;
+    let metadata_contents = if let Some(AssetMetadataInfo {
+        url: Some(metadata_url),
+        hash: Some(metadata_hash),
+        ..
+    }) = asset_entry.metadata.as_ref()
+    {
+        Some(
+            asset_blob_cache_get_asset_contents(
+                asset_blob_cache,
+                api_client,
+                metadata_url,
+                metadata_hash,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    Ok((data_contents, metadata_contents, asset_entry))
 }
 
 /// WARNING: Does not check access, see `get_asset_entry_checked`.

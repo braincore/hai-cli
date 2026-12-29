@@ -54,6 +54,58 @@ impl std::error::Error for CryptoError {}
 // Key Types
 //
 
+/// Defines the asymmetric encryption algorithm used for AES-key wrapping.
+///
+/// Stored as `algorithm` in the metadata of `enc*.pub` and `enc_*.key` assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptionAlgorithm {
+    /// X25519 + HKDF-SHA256 + AES-256-GCM
+    X25519,
+}
+
+impl EncryptionAlgorithm {
+    /// Name used in key metadata.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EncryptionAlgorithm::X25519 => "X25519",
+        }
+    }
+
+    /// Parse the name used in key metadata. `None` if unsupported.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "X25519" => Some(EncryptionAlgorithm::X25519),
+            _ => None,
+        }
+    }
+}
+
+/// Algorithm of a signing key.
+///
+/// Stored as `algorithm` in the metadata of `sign*.pub` and `sign_*.key`
+/// assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningAlgorithm {
+    Ed25519,
+}
+
+impl SigningAlgorithm {
+    /// Name used in key metadata.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SigningAlgorithm::Ed25519 => "Ed25519",
+        }
+    }
+
+    /// Parse the name used in key metadata. `None` if unsupported.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Ed25519" => Some(SigningAlgorithm::Ed25519),
+            _ => None,
+        }
+    }
+}
+
 /// A bundle of X25519 encryption and Ed25519 signing keys.
 pub struct KeyBundle {
     /// X25519 encryption secret key
@@ -2104,6 +2156,27 @@ pub fn plaintext_size_from_encrypted_size(encrypted_size: u64, chunk_size: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_algorithm_names_are_unchanged() {
+        // Test that code changes have not changed the algorithm names because
+        // these are persisted in asset key metadata!
+        assert_eq!(EncryptionAlgorithm::X25519.as_str(), "X25519");
+        assert_eq!(
+            EncryptionAlgorithm::from_name("X25519"),
+            Some(EncryptionAlgorithm::X25519)
+        );
+        assert_eq!(EncryptionAlgorithm::from_name("Ed25519"), None);
+        assert_eq!(EncryptionAlgorithm::from_name("unknown"), None);
+
+        assert_eq!(SigningAlgorithm::Ed25519.as_str(), "Ed25519");
+        assert_eq!(
+            SigningAlgorithm::from_name("Ed25519"),
+            Some(SigningAlgorithm::Ed25519)
+        );
+        assert_eq!(SigningAlgorithm::from_name("X25519"), None);
+        assert_eq!(SigningAlgorithm::from_name("unknown"), None);
+    }
 
     #[test]
     fn test_key_generation() {

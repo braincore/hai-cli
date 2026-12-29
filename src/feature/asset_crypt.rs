@@ -519,7 +519,7 @@ pub async fn asset_crypt_setup(
     //
     let enc_pub_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": "X25519",
+        "algorithm": crypt::EncryptionAlgorithm::X25519.as_str(),
         "key_id": enc_key_id,
     })
     .to_string();
@@ -541,7 +541,7 @@ pub async fn asset_crypt_setup(
 
     let sign_pub_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": "Ed25519",
+        "algorithm": crypt::SigningAlgorithm::Ed25519.as_str(),
         "key_id": sign_key_id,
     })
     .to_string();
@@ -562,7 +562,7 @@ pub async fn asset_crypt_setup(
 
     let enc_key_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": "X25519",
+        "algorithm": crypt::EncryptionAlgorithm::X25519.as_str(),
         "kdf": "argon2id",
         "key_id": enc_key_id,
     })
@@ -577,7 +577,7 @@ pub async fn asset_crypt_setup(
 
     let sign_key_md = serde_json::json!({
         "created_at": ts,
-        "algorithm": "Ed25519",
+        "algorithm": crypt::SigningAlgorithm::Ed25519.as_str(),
         "kdf": "argon2id",
         "key_id": sign_key_id,
     })
@@ -779,10 +779,8 @@ pub async fn get_encryption_key(
     };
 
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
-        Ok((key_contents, key_id, _md_contents, _entry)) => {
-            let recipient_pub = PublicKey::from(
-                <[u8; 32]>::try_from(&key_contents[..]).map_err(|_| "Invalid key".to_string())?,
-            );
+        Ok((key_contents, key_id, md_json, _entry)) => {
+            let recipient_pub = parse_encryption_public_key(&key_contents, &md_json)?;
             if crypt::format_key_id(&crypt::derive_encryption_key_id(&recipient_pub)) == key_id {
                 Ok(Some(EncryptKeyInfo {
                     enc_key: recipient_pub,
@@ -825,11 +823,8 @@ pub async fn get_verifying_key(
         }
     };
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
-        Ok((key_contents, key_id, _md_contents, _entry)) => {
-            let mut verifying_key_pub_bytes = [0u8; 32];
-            verifying_key_pub_bytes.copy_from_slice(&key_contents);
-            let verifying_key = VerifyingKey::from_bytes(&verifying_key_pub_bytes)
-                .map_err(|_e| "Invalid key".to_string())?;
+        Ok((key_contents, key_id, md_json, _entry)) => {
+            let verifying_key = parse_verifying_key(&key_contents, &md_json)?;
             if crypt::format_key_id(&crypt::derive_signing_key_id(&verifying_key)) == key_id {
                 Ok(Some(VerifyingKeyInfo {
                     verify_key: verifying_key,
@@ -1137,10 +1132,14 @@ pub async fn get_encrypted_decryption_key(
         }
     };
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
-        Ok((key_contents, _key_id, _md_contents, _entry)) => Ok(Some(
-            crypt::EncryptedEncryptionKey::from_bytes(&key_contents)
-                .map_err(|e| format!("failed to parse encryption key: {}", e))?,
-        )),
+        Ok((key_contents, _key_id, md_json, _entry)) => {
+            match encryption_algorithm_from_metadata(&md_json)? {
+                crypt::EncryptionAlgorithm::X25519 => Ok(Some(
+                    crypt::EncryptedEncryptionKey::from_bytes(&key_contents)
+                        .map_err(|e| format!("failed to parse encryption key: {}", e))?,
+                )),
+            }
+        }
         Err(e) => match e {
             GetKeyError::NoKey => Ok(None),
             GetKeyError::BrokenKey => Err("key broken/invalid".to_string()),
@@ -1171,15 +1170,78 @@ pub async fn get_encrypted_signing_key(
         }
     };
     match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
-        Ok((key_contents, _key_id, _md_contents, _entry)) => Ok(Some(
-            crypt::EncryptedSigningKey::from_bytes(&key_contents)
-                .map_err(|e| format!("failed to parse signing key: {}", e))?,
-        )),
+        Ok((key_contents, _key_id, md_json, _entry)) => {
+            match signing_algorithm_from_metadata(&md_json)? {
+                crypt::SigningAlgorithm::Ed25519 => Ok(Some(
+                    crypt::EncryptedSigningKey::from_bytes(&key_contents)
+                        .map_err(|e| format!("failed to parse signing key: {}", e))?,
+                )),
+            }
+        }
         Err(e) => match e {
             GetKeyError::NoKey => Ok(None),
             GetKeyError::BrokenKey => Err("key broken/invalid".to_string()),
             GetKeyError::DataFetchFailed(failure) => Err(format!("key fetch failed: {}", failure)),
         },
+    }
+}
+
+/// Read the algorithm of an encryption key from its metadata.
+fn encryption_algorithm_from_metadata(
+    md_json: &serde_json::Value,
+) -> Result<crypt::EncryptionAlgorithm, String> {
+    let name = md_json
+        .get("algorithm")
+        .and_then(|v| v.as_str())
+        .ok_or("encryption key metadata missing `algorithm`")?;
+    crypt::EncryptionAlgorithm::from_name(name)
+        .ok_or_else(|| format!("unsupported encryption key algorithm: {}", name))
+}
+
+/// Read the algorithm of a signing key from its metadata.
+fn signing_algorithm_from_metadata(
+    md_json: &serde_json::Value,
+) -> Result<crypt::SigningAlgorithm, String> {
+    let name = md_json
+        .get("algorithm")
+        .and_then(|v| v.as_str())
+        .ok_or("signing key metadata missing `algorithm`")?;
+    crypt::SigningAlgorithm::from_name(name)
+        .ok_or_else(|| format!("unsupported signing key algorithm: {}", name))
+}
+
+/// Parse the raw metadata contents of a key asset.
+fn parse_key_metadata(md_contents: Option<&[u8]>) -> Result<serde_json::Value, String> {
+    let md_contents = md_contents.ok_or("key has no metadata")?;
+    serde_json::from_slice(md_contents).map_err(|e| format!("failed to parse key metadata: {}", e))
+}
+
+/// Parse a public encryption key according to its metadata's `algorithm`.
+fn parse_encryption_public_key(
+    key_contents: &[u8],
+    md_json: &serde_json::Value,
+) -> Result<PublicKey, String> {
+    match encryption_algorithm_from_metadata(md_json)? {
+        crypt::EncryptionAlgorithm::X25519 => {
+            let bytes = <[u8; 32]>::try_from(key_contents)
+                .map_err(|_| "invalid X25519 public key length".to_string())?;
+            Ok(PublicKey::from(bytes))
+        }
+    }
+}
+
+/// Parse a public verifying key according to its metadata's `algorithm`.
+fn parse_verifying_key(
+    key_contents: &[u8],
+    md_json: &serde_json::Value,
+) -> Result<VerifyingKey, String> {
+    match signing_algorithm_from_metadata(md_json)? {
+        crypt::SigningAlgorithm::Ed25519 => {
+            let bytes = <[u8; 32]>::try_from(key_contents)
+                .map_err(|_| "invalid Ed25519 public key length".to_string())?;
+            VerifyingKey::from_bytes(&bytes)
+                .map_err(|e| format!("invalid Ed25519 public key: {}", e))
+        }
     }
 }
 
@@ -1544,8 +1606,6 @@ pub async fn asset_crypt_recover(
 ) -> Result<crate::crypt::KeyBundle, CryptRecoverError> {
     use crate::asset_reader::{self, GetAssetError};
     use crate::crypt::{RecoveryCode, parse_recovery_file};
-    use ed25519_dalek::VerifyingKey;
-    use x25519_dalek::PublicKey;
 
     // Parse the recovery code
     let recovery_code = RecoveryCode::from_hex(recovery_code_str)
@@ -1605,7 +1665,7 @@ pub async fn asset_crypt_recover(
 
     // Fetch encryption public key
     let enc_pub_name = format!("/{username}/.keys/enc_{enc_key_id}.pub");
-    let enc_pub_data = match asset_reader::get_asset(
+    let (enc_pub_data, enc_pub_md) = match asset_reader::get_asset_and_metadata(
         asset_blob_cache.clone(),
         &api_client,
         &enc_pub_name,
@@ -1614,7 +1674,7 @@ pub async fn asset_crypt_recover(
     )
     .await
     {
-        Ok((data, _entry)) => data,
+        Ok((data, md_contents, _entry)) => (data, md_contents),
         Err(e) => match e {
             GetAssetError::AccessDenied => {
                 return Err(CryptRecoverError::Other(format!(
@@ -1637,18 +1697,13 @@ pub async fn asset_crypt_recover(
         },
     };
 
-    if enc_pub_data.len() != 32 {
-        return Err(CryptRecoverError::Other(
-            "Invalid encryption public key length".to_string(),
-        ));
-    }
-    let mut enc_pub_bytes = [0u8; 32];
-    enc_pub_bytes.copy_from_slice(&enc_pub_data);
-    let encryption_public = PublicKey::from(enc_pub_bytes);
+    let encryption_public = parse_key_metadata(enc_pub_md.as_deref())
+        .and_then(|md_json| parse_encryption_public_key(&enc_pub_data, &md_json))
+        .map_err(|e| CryptRecoverError::Other(format!("Invalid encryption public key: {}", e)))?;
 
     // Fetch signing public key
     let sign_pub_name = format!("/{username}/.keys/sign_{sign_key_id}.pub");
-    let sign_pub_data = match asset_reader::get_asset(
+    let (sign_pub_data, sign_pub_md) = match asset_reader::get_asset_and_metadata(
         asset_blob_cache.clone(),
         &api_client,
         &sign_pub_name,
@@ -1657,7 +1712,7 @@ pub async fn asset_crypt_recover(
     )
     .await
     {
-        Ok((data, _entry)) => data,
+        Ok((data, md_contents, _entry)) => (data, md_contents),
         Err(e) => match e {
             GetAssetError::AccessDenied => {
                 return Err(CryptRecoverError::Other(format!(
@@ -1680,14 +1735,8 @@ pub async fn asset_crypt_recover(
         },
     };
 
-    if sign_pub_data.len() != 32 {
-        return Err(CryptRecoverError::Other(
-            "Invalid signing public key length".to_string(),
-        ));
-    }
-    let mut sign_pub_bytes = [0u8; 32];
-    sign_pub_bytes.copy_from_slice(&sign_pub_data);
-    let verifying_key = VerifyingKey::from_bytes(&sign_pub_bytes)
+    let verifying_key = parse_key_metadata(sign_pub_md.as_deref())
+        .and_then(|md_json| parse_verifying_key(&sign_pub_data, &md_json))
         .map_err(|e| CryptRecoverError::Other(format!("Invalid verifying key: {}", e)))?;
 
     let recovery_contents = String::from_utf8_lossy(&recovery_data).to_string();
@@ -2263,35 +2312,32 @@ pub async fn sign_message_using_ed25519_key(
 ) -> Result<(String, [u8; 64]), SignMessageError> {
     // Fetch signing public key
     let verifying_key_asset_name = format!("/{username}/.keys/sign.pub");
-    let verifying_key_pub_data = match asset_reader::get_asset_using_cache(
-        asset_blob_cache.clone(),
-        &api_client,
-        &verifying_key_asset_name,
-        true,
-        None,
-    )
-    .await
-    {
-        Ok((data, _entry)) => data,
-        Err(e) => match e {
-            GetAssetError::AccessDenied => {
-                return Err(SignMessageError::KeyNotFound);
-            }
-            GetAssetError::BadName => {
-                return Err(SignMessageError::KeyNotFound);
-            }
-            GetAssetError::DataFetchFailed(_failure) => {
-                return Err(SignMessageError::FetchFailed);
-            }
-        },
-    };
+    let (verifying_key_pub_data, verifying_key_md) =
+        match asset_reader::get_asset_and_metadata_using_cache(
+            asset_blob_cache.clone(),
+            &api_client,
+            &verifying_key_asset_name,
+            true,
+            None,
+        )
+        .await
+        {
+            Ok((data, md_contents, _entry)) => (data, md_contents),
+            Err(e) => match e {
+                GetAssetError::AccessDenied => {
+                    return Err(SignMessageError::KeyNotFound);
+                }
+                GetAssetError::BadName => {
+                    return Err(SignMessageError::KeyNotFound);
+                }
+                GetAssetError::DataFetchFailed(_failure) => {
+                    return Err(SignMessageError::FetchFailed);
+                }
+            },
+        };
 
-    if verifying_key_pub_data.len() != 32 {
-        return Err(SignMessageError::InvalidKey);
-    }
-    let mut verifying_key_pub_bytes = [0u8; 32];
-    verifying_key_pub_bytes.copy_from_slice(&verifying_key_pub_data);
-    let verifying_key = VerifyingKey::from_bytes(&verifying_key_pub_bytes)
+    let verifying_key = parse_key_metadata(verifying_key_md.as_deref())
+        .and_then(|md_json| parse_verifying_key(&verifying_key_pub_data, &md_json))
         .map_err(|_e| SignMessageError::InvalidKey)?;
     let signing_key_id = crypt::format_key_id(&crypt::derive_signing_key_id(&verifying_key));
 
@@ -2337,35 +2383,32 @@ pub async fn verify_signature_using_ed25519_key(
     let (username, signing_key_id) =
         parse_signer_key_id(signer_key_id).map_err(|_e| VerifySignatureError::InvalidKey)?;
     let verifying_key_asset_name = format!("/{username}/.keys/sign_{signing_key_id}.pub");
-    let verifying_key_pub_data = match asset_reader::get_asset_using_cache(
-        asset_blob_cache.clone(),
-        &api_client,
-        &verifying_key_asset_name,
-        true,
-        None,
-    )
-    .await
-    {
-        Ok((data, _entry)) => data,
-        Err(e) => match e {
-            GetAssetError::AccessDenied => {
-                return Err(VerifySignatureError::KeyNotFound);
-            }
-            GetAssetError::BadName => {
-                return Err(VerifySignatureError::KeyNotFound);
-            }
-            GetAssetError::DataFetchFailed(_) => {
-                return Err(VerifySignatureError::FetchFailed);
-            }
-        },
-    };
+    let (verifying_key_pub_data, verifying_key_md) =
+        match asset_reader::get_asset_and_metadata_using_cache(
+            asset_blob_cache.clone(),
+            &api_client,
+            &verifying_key_asset_name,
+            true,
+            None,
+        )
+        .await
+        {
+            Ok((data, md_contents, _entry)) => (data, md_contents),
+            Err(e) => match e {
+                GetAssetError::AccessDenied => {
+                    return Err(VerifySignatureError::KeyNotFound);
+                }
+                GetAssetError::BadName => {
+                    return Err(VerifySignatureError::KeyNotFound);
+                }
+                GetAssetError::DataFetchFailed(_) => {
+                    return Err(VerifySignatureError::FetchFailed);
+                }
+            },
+        };
 
-    if verifying_key_pub_data.len() != 32 {
-        return Err(VerifySignatureError::InvalidKey);
-    }
-    let mut verifying_key_pub_bytes = [0u8; 32];
-    verifying_key_pub_bytes.copy_from_slice(&verifying_key_pub_data);
-    let verifying_key = VerifyingKey::from_bytes(&verifying_key_pub_bytes)
+    let verifying_key = parse_key_metadata(verifying_key_md.as_deref())
+        .and_then(|md_json| parse_verifying_key(&verifying_key_pub_data, &md_json))
         .map_err(|_e| VerifySignatureError::InvalidKey)?;
     let signature = Signature::from_bytes(&signature_bytes);
     Ok(verifying_key.verify(message, &signature).is_ok())
@@ -2416,10 +2459,9 @@ pub async fn get_ed25519_for_ssh_key(
     api_client: &HaiClient,
     username: &str,
 ) -> Result<(String, String, zeroize::Zeroizing<String>), SshKeyGenerationError> {
-    use ed25519_dalek::VerifyingKey;
     // Fetch signing public key
     let verifying_key_asset_name = format!("/{username}/.keys/sign.pub");
-    let verifying_key_pub_data = match asset_reader::get_asset(
+    let (verifying_key_pub_data, verifying_key_md) = match asset_reader::get_asset_and_metadata(
         asset_blob_cache.clone(),
         &api_client,
         &verifying_key_asset_name,
@@ -2428,7 +2470,7 @@ pub async fn get_ed25519_for_ssh_key(
     )
     .await
     {
-        Ok((data, _entry)) => data,
+        Ok((data, md_contents, _entry)) => (data, md_contents),
         Err(e) => match e {
             GetAssetError::AccessDenied => {
                 return Err(SshKeyGenerationError::KeyNotFound);
@@ -2442,12 +2484,8 @@ pub async fn get_ed25519_for_ssh_key(
         },
     };
 
-    if verifying_key_pub_data.len() != 32 {
-        return Err(SshKeyGenerationError::InvalidKey);
-    }
-    let mut verifying_key_pub_bytes = [0u8; 32];
-    verifying_key_pub_bytes.copy_from_slice(&verifying_key_pub_data);
-    let verifying_key = VerifyingKey::from_bytes(&verifying_key_pub_bytes)
+    let verifying_key = parse_key_metadata(verifying_key_md.as_deref())
+        .and_then(|md_json| parse_verifying_key(&verifying_key_pub_data, &md_json))
         .map_err(|_e| SshKeyGenerationError::InvalidKey)?;
     let signing_key_id = crypt::format_key_id(&crypt::derive_signing_key_id(&verifying_key));
     let ssh_public_key = to_ssh_authorized_key(verifying_key.as_bytes(), "test");
