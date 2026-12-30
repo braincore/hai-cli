@@ -932,6 +932,23 @@ fn parse_recipient_key_id(s: &str) -> Result<(KeyRecipient, String), String> {
 pub struct AssetKeyMaterial {
     pub unlocked_akm: UnlockedAssetKeyMaterial,
     pub locked_akms: Vec<LockedAssetKeyMaterial>,
+    /// AES keys that were replaced, newest first. See `PreviousAesKey`.
+    pub previous: Vec<PreviousAesKey>,
+}
+
+#[derive(Clone, Debug)]
+/// An AES key that no longer encrypts new content, stored in
+/// `encrypted.previous[]` of an asset's metadata.
+///
+/// Contents and metadata can't be updated atomically, and older revisions
+/// (including all prior entries of a log) aren't re-encrypted. This keeps that
+/// content readable using the latest metadata. Its presence also marks that the
+/// asset has revisions that use an older key.
+pub struct PreviousAesKey {
+    /// None if it couldn't be unwrapped by the current user.
+    pub aes_key: Option<crypt::AesKey>,
+    /// Copies of the AES key for every recipient (including current user).
+    pub locked_akms: Vec<LockedAssetKeyMaterial>,
 }
 
 impl AssetKeyMaterial {
@@ -968,7 +985,50 @@ impl AssetKeyMaterial {
         Ok(Self {
             unlocked_akm: writer_akm,
             locked_akms: other_recipients,
+            previous: Vec::new(),
         })
+    }
+
+    /// Replace the AES key with a new one.
+    ///
+    /// Only the given keys can unwrap the new AES key. The replaced AES key is
+    /// kept in `previous`, also wrapped with only the given keys.
+    pub fn rotate(
+        &self,
+        writer_enc_key: EncryptKeyInfo,
+        other_enc_keys: &[EncryptKeyInfo],
+    ) -> Result<Self, String> {
+        let mut rotated = Self::new_for_recipients(writer_enc_key.clone(), other_enc_keys)?;
+        let replaced_aes_keys = std::iter::once(Some(&self.unlocked_akm.sym_key_info.aes_key))
+            .chain(self.previous.iter().map(|prev| prev.aes_key.as_ref()));
+        for aes_key in replaced_aes_keys {
+            let aes_key = aes_key.ok_or("cannot unwrap a previous AES key")?;
+            let locked_akms = std::iter::once(&writer_enc_key)
+                .chain(other_enc_keys)
+                .map(|enc_key| LockedAssetKeyMaterial::new(enc_key.clone(), aes_key))
+                .collect::<Result<Vec<_>, _>>()?;
+            rotated.previous.push(PreviousAesKey {
+                aes_key: Some(aes_key.clone()),
+                locked_akms,
+            });
+        }
+        Ok(rotated)
+    }
+
+    /// Decrypt contents, falling back to previous AES keys.
+    pub fn decrypt(&self, contents: &[u8]) -> Result<Vec<u8>, crypt::CryptoError> {
+        self.decrypt_with_current_key(contents).or_else(|e| {
+            self.previous
+                .iter()
+                .filter_map(|prev| prev.aes_key.as_ref())
+                .find_map(|aes_key| decrypt_asset_with_aes_key(aes_key, contents).ok())
+                .ok_or(e)
+        })
+    }
+
+    /// Decrypt contents. Fails if a previous AES key was used.
+    pub fn decrypt_with_current_key(&self, contents: &[u8]) -> Result<Vec<u8>, crypt::CryptoError> {
+        decrypt_asset_with_aes_key(&self.unlocked_akm.sym_key_info.aes_key, contents)
     }
 
     /// Add a new recipient to this shared key material.
@@ -983,6 +1043,13 @@ impl AssetKeyMaterial {
                 && locked.enc_key_id == enc_key_info.enc_key_id
             {
                 return Ok(false);
+            }
+        }
+        // Without the previous keys, the recipient couldn't read older revisions.
+        for prev in &mut self.previous {
+            if let Some(aes_key) = &prev.aes_key {
+                prev.locked_akms
+                    .push(LockedAssetKeyMaterial::new(enc_key_info.clone(), aes_key)?);
             }
         }
         let locked =
@@ -1002,6 +1069,10 @@ impl AssetKeyMaterial {
         let before_len = self.locked_akms.len();
         self.locked_akms
             .retain(|locked| &locked.recipient != recipient);
+        for prev in &mut self.previous {
+            prev.locked_akms
+                .retain(|locked| &locked.recipient != recipient);
+        }
         Ok(before_len != self.locked_akms.len())
     }
 
@@ -1018,19 +1089,35 @@ impl AssetKeyMaterial {
 
     /// Generate the `encrypted` metadata section.
     pub fn to_encrypted_metadata_json(&self) -> serde_json::Value {
-        let mut infos = self.all_recipient_key_infos();
-        // Sort for stability
-        infos.sort_by(|a, b| a.recipient_key_id().cmp(&b.recipient_key_id()));
+        fn to_json(mut infos: Vec<RecipientKeyInfo>) -> serde_json::Value {
+            // Sort for stability
+            infos.sort_by(|a, b| a.recipient_key_id().cmp(&b.recipient_key_id()));
+            let keys: Vec<serde_json::Value> = infos
+                .iter()
+                .map(recipient_key_info_to_key_entry_json)
+                .collect();
+            serde_json::json!({
+                "algorithm": "AES-GCM",
+                "keys": keys
+            })
+        }
 
-        let keys: Vec<serde_json::Value> = infos
-            .iter()
-            .map(recipient_key_info_to_key_entry_json)
-            .collect();
-
-        serde_json::json!({
-            "algorithm": "AES-GCM",
-            "keys": keys
-        })
+        let mut encrypted = to_json(self.all_recipient_key_infos());
+        if !self.previous.is_empty() {
+            encrypted["previous"] = self
+                .previous
+                .iter()
+                .map(|prev| {
+                    to_json(
+                        prev.locked_akms
+                            .iter()
+                            .map(|locked| locked.to_recipient_key_info())
+                            .collect(),
+                    )
+                })
+                .collect();
+        }
+        encrypted
     }
 
     /// Reconstruct from metadata, unlocking only the current user's key.
@@ -1069,10 +1156,19 @@ impl AssetKeyMaterial {
                 sym_key_info,
             },
             locked_akms: other_recipients,
+            previous: previous_keys_from_metadata_json(md_json)?
+                .into_iter()
+                .map(|locked_akms| PreviousAesKey {
+                    aes_key: None,
+                    locked_akms,
+                })
+                .collect(),
         })
     }
 
     /// Reconstruct from metadata, unlocking only the current user's key.
+    ///
+    /// Previous AES keys are left locked.
     pub fn from_metadata_contents(
         md_contents: &[u8],
         current_recipient: &KeyRecipient,
@@ -1266,10 +1362,10 @@ pub async fn get_key(
         .await
     {
         Ok((data_contents, Some(md_contents), entry)) => {
-            let md_json = serde_json::from_str::<serde_json::Value>(
-                &String::from_utf8_lossy(&md_contents).to_string(),
-            )
-            .expect("failed to parse metadata JSON");
+            // The key may belong to another user, so don't trust its metadata
+            // to be well-formed.
+            let md_json = serde_json::from_slice::<serde_json::Value>(&md_contents)
+                .map_err(|_| GetKeyError::BrokenKey)?;
             if let Some(key_id) = md_json.get("key_id")
                 && let Some(key_id) = key_id.as_str()
             {
@@ -1288,6 +1384,28 @@ pub async fn get_key(
     }
 }
 
+/// Parse `encrypted.previous[]`: the recipients' copies of each replaced AES key.
+pub fn previous_keys_from_metadata_json(
+    md_json: &serde_json::Value,
+) -> Result<Vec<Vec<LockedAssetKeyMaterial>>, String> {
+    let Some(previous) = md_json.get("encrypted").and_then(|e| e.get("previous")) else {
+        return Ok(Vec::new());
+    };
+    previous
+        .as_array()
+        .ok_or("encrypted.previous is not an array")?
+        .iter()
+        .map(|prev| {
+            prev.get("keys")
+                .and_then(|keys| keys.as_array())
+                .ok_or("encrypted.previous entry has no keys")?
+                .iter()
+                .map(LockedAssetKeyMaterial::from_metadata_entry)
+                .collect()
+        })
+        .collect()
+}
+
 pub fn recipient_key_info_to_key_entry_json(info: &RecipientKeyInfo) -> serde_json::Value {
     serde_json::json!({
         "encrypted_key": info.enc_aes_key_hex,
@@ -1295,11 +1413,17 @@ pub fn recipient_key_info_to_key_entry_json(info: &RecipientKeyInfo) -> serde_js
     })
 }
 
+/// Set the encryption metadata of a new asset.
 pub async fn put_asset_encryption_metadata(
     api_client: &HaiClient,
     asset_name: &str,
     akm_info: &AssetKeyMaterial,
 ) -> Result<AssetEntry, String> {
+    let akm_info = AssetKeyMaterial {
+        // New asset has no previous keys
+        previous: Vec::new(),
+        ..akm_info.clone()
+    };
     let md_contents = serde_json::json!({
         "encrypted": akm_info.to_encrypted_metadata_json()
     })
@@ -1365,6 +1489,13 @@ pub enum MetadataEncryptionInfoParseError {
     RecipientMissing,
 }
 
+pub fn decrypt_asset_with_aes_key(
+    aes_key: &crypt::AesKey,
+    contents: &[u8],
+) -> Result<Vec<u8>, crypt::CryptoError> {
+    crypt::decrypt_content(&crypt::EncryptedContent::from_bytes(contents)?, aes_key)
+}
+
 pub fn encrypt_asset_with_aes_key(aes_key: &crypt::AesKey, contents: &[u8]) -> Vec<u8> {
     crypt::encrypt_content(contents, aes_key)
         .expect("unexpected failure to encrypt content")
@@ -1378,6 +1509,8 @@ pub enum AssetKeyMaterialDecryptionError {
     PasswordCancelled,
     /// Bad password is most likely.
     EncryptionKeyDecryptionError(String),
+    /// None of the available AES keys decrypt the contents.
+    ContentDecryptionFailed,
 }
 
 impl ::std::fmt::Display for AssetKeyMaterialDecryptionError {
@@ -1394,6 +1527,9 @@ impl ::std::fmt::Display for AssetKeyMaterialDecryptionError {
             }
             AssetKeyMaterialDecryptionError::EncryptionKeyDecryptionError(e) => {
                 write!(f, "failed to decrypt encryption key (bad password?): {}", e)
+            }
+            AssetKeyMaterialDecryptionError::ContentDecryptionFailed => {
+                write!(f, "contents don't match any available key")
             }
         }
     }
@@ -1472,6 +1608,166 @@ pub async fn get_symmetric_key_ez(
 
 // --
 
+/// Decrypt using the keys in `md_contents`: the current AES key and (if not
+/// successful) previous ones.
+///
+/// # Arguments
+///
+/// - `try_decrypt` must fail if given the wrong key. AES-GCM guarantees this
+///   except for empty contents, for which any key works.
+///
+/// Returns None if the metadata doesn't specify encryption.
+async fn decrypt_with_metadata<T: Send>(
+    io: &Io,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    asset_keyring: Arc<Mutex<AssetKeyring>>,
+    api_client: &HaiClient,
+    recipient: Option<&KeyRecipient>,
+    md_contents: &[u8],
+    try_decrypt: &mut (impl FnMut(&crypt::AesKey) -> Result<T, crypt::CryptoError> + Send),
+) -> Result<Option<T>, AssetKeyMaterialDecryptionError> {
+    //
+    // Try current key
+    //
+    let current = match parse_metadata_for_encryption_info(md_contents, recipient) {
+        Ok(rec_key_info) => rec_key_info,
+        Err(MetadataEncryptionInfoParseError::NoRecipient)
+        | Err(MetadataEncryptionInfoParseError::Unencrypted) => return Ok(None),
+        Err(MetadataEncryptionInfoParseError::RecipientMissing) => {
+            return Err(AssetKeyMaterialDecryptionError::NoDecryptionKey);
+        }
+    };
+    let sym_key_info = get_symmetric_key_ez(
+        io,
+        asset_blob_cache.clone(),
+        asset_keyring.clone(),
+        api_client,
+        &current,
+    )
+    .await?;
+    if let Ok(decrypted) = try_decrypt(&sym_key_info.aes_key) {
+        return Ok(Some(decrypted));
+    }
+
+    //
+    // Try previous keys
+    //
+    let previous = serde_json::from_slice::<serde_json::Value>(md_contents)
+        .ok()
+        .and_then(|md_json| previous_keys_from_metadata_json(&md_json).ok())
+        .unwrap_or_default();
+    for locked in previous
+        .iter()
+        .filter_map(|keys| keys.iter().find(|l| l.recipient == current.recipient))
+    {
+        let sym_key_info = get_symmetric_key_ez(
+            io,
+            asset_blob_cache.clone(),
+            asset_keyring.clone(),
+            api_client,
+            &locked.to_recipient_key_info(),
+        )
+        .await?;
+        if let Ok(decrypted) = try_decrypt(&sym_key_info.aes_key) {
+            return Ok(Some(decrypted));
+        }
+    }
+    Err(AssetKeyMaterialDecryptionError::ContentDecryptionFailed)
+}
+
+/// Whether contents plausibly start with the header of encrypted contents.
+/// Never true for text.
+pub fn has_encrypted_header(contents: &[u8]) -> bool {
+    contents
+        .get(12..16)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .is_some_and(|chunk_size| (1024..=64 * 1024 * 1024).contains(&chunk_size))
+}
+
+/// Decrypt the contents of a specific revision of an asset.
+///
+/// A revision's own metadata isn't always enough since contents and metadata
+/// are written separately:
+///
+/// - A new asset's first revision has no metadata yet, but is encrypted.
+/// - The user may have been granted access after the revision was created,
+///   which is common for shared asset-logs.
+/// - A writer may have used an AES key that was being replaced.
+///
+/// So if `use_latest_md_as_fallback` is set, the latest metadata is also
+/// tried. It has the current AES key and any that it replaced.
+///
+/// Returns None if the contents aren't encrypted.
+pub async fn decrypt_revision<T: Send>(
+    io: &Io,
+    asset_blob_cache: Arc<AssetBlobCache>,
+    asset_keyring: Arc<Mutex<AssetKeyring>>,
+    api_client: &HaiClient,
+    recipient: Option<&KeyRecipient>,
+    asset_name: &str,
+    has_encrypted_header: bool,
+    md_contents: Option<&[u8]>,
+    use_latest_md_as_fallback: bool,
+    mut try_decrypt: impl FnMut(&crypt::AesKey) -> Result<T, crypt::CryptoError> + Send,
+) -> Result<Option<T>, AssetKeyMaterialDecryptionError> {
+    use AssetKeyMaterialDecryptionError::{ContentDecryptionFailed, NoDecryptionKey};
+
+    let res = match md_contents {
+        Some(md_contents) => {
+            decrypt_with_metadata(
+                io,
+                asset_blob_cache.clone(),
+                asset_keyring.clone(),
+                api_client,
+                recipient,
+                md_contents,
+                &mut try_decrypt,
+            )
+            .await
+        }
+        None => Ok(None),
+    };
+    let try_latest = use_latest_md_as_fallback
+        && match &res {
+            Ok(Some(_)) => false,
+            Ok(None) => recipient.is_some() && has_encrypted_header,
+            Err(NoDecryptionKey | ContentDecryptionFailed) => true,
+            Err(_) => false,
+        };
+    if !try_latest {
+        return res;
+    }
+    let Ok((Some(latest_md_contents), _)) = asset_reader::get_only_asset_metadata(
+        asset_blob_cache.clone(),
+        api_client,
+        asset_name,
+        true,
+        None,
+    )
+    .await
+    else {
+        return res;
+    };
+    match decrypt_with_metadata(
+        io,
+        asset_blob_cache,
+        asset_keyring,
+        api_client,
+        recipient,
+        &latest_md_contents,
+        &mut try_decrypt,
+    )
+    .await
+    {
+        Ok(Some(decrypted)) => Ok(Some(decrypted)),
+        // If `res` is Ok(None), the contents are unencrypted after all.
+        Ok(None) | Err(NoDecryptionKey | ContentDecryptionFailed) => res,
+        Err(e) => Err(e),
+    }
+}
+
+/// Decrypt the contents of the latest revision of an asset.
 pub async fn maybe_decrypt_asset_contents(
     io: &Io,
     asset_blob_cache: Arc<AssetBlobCache>,
@@ -1481,39 +1777,25 @@ pub async fn maybe_decrypt_asset_contents(
     asset_contents: &[u8],
     md_contents: Option<&[u8]>,
 ) -> Result<Vec<u8>, AssetKeyMaterialDecryptionError> {
-    if let Some(md_contents) = md_contents {
-        match parse_metadata_for_encryption_info(&md_contents, recipient) {
-            Ok(rec_key_info) => get_symmetric_key_ez(
-                io,
-                asset_blob_cache,
-                asset_keyring,
-                &api_client,
-                &rec_key_info,
-            )
-            .await
-            .map(|sym_info| {
-                let enc_content = crypt::EncryptedContent::from_bytes(&asset_contents).unwrap();
-                crypt::decrypt_content(&enc_content, &sym_info.aes_key).unwrap()
-            }),
-            Err(MetadataEncryptionInfoParseError::NoRecipient) => Ok(asset_contents.to_vec()),
-            Err(MetadataEncryptionInfoParseError::RecipientMissing) => {
-                Err(AssetKeyMaterialDecryptionError::NoDecryptionKey)
-            }
-            Err(MetadataEncryptionInfoParseError::Unencrypted) => Ok(asset_contents.to_vec()),
-        }
-    } else {
-        Ok(asset_contents.to_vec())
-    }
+    let Some(md_contents) = md_contents else {
+        return Ok(asset_contents.to_vec());
+    };
+    decrypt_with_metadata(
+        io,
+        asset_blob_cache,
+        asset_keyring,
+        api_client,
+        recipient,
+        md_contents,
+        &mut |aes_key: &crypt::AesKey| decrypt_asset_with_aes_key(aes_key, asset_contents),
+    )
+    .await
+    .map(|decrypted| decrypted.unwrap_or_else(|| asset_contents.to_vec()))
 }
-
-// --
 
 /// Use this to decrypt older revisions of an asset, especially log assets.
 ///
-/// This function solves the problem where a user was assigned a decryption key
-/// well after the creation of the asset-log. This means that for a given
-/// revision, the associated metadata may not have the necessary encryption
-/// information, but the latest metadata will.
+/// See `decrypt_revision`.
 pub async fn maybe_decrypt_asset_contents_with_latest_md_fallback(
     io: &Io,
     asset_blob_cache: Arc<AssetBlobCache>,
@@ -1525,48 +1807,20 @@ pub async fn maybe_decrypt_asset_contents_with_latest_md_fallback(
     md_contents: Option<&[u8]>,
     use_latest_md_as_fallback: bool,
 ) -> Result<Vec<u8>, AssetKeyMaterialDecryptionError> {
-    match maybe_decrypt_asset_contents(
+    decrypt_revision(
         io,
-        asset_blob_cache.clone(),
-        asset_keyring.clone(),
+        asset_blob_cache,
+        asset_keyring,
         api_client,
         recipient,
-        asset_contents,
-        md_contents.as_deref(),
+        asset_name,
+        has_encrypted_header(asset_contents),
+        md_contents,
+        use_latest_md_as_fallback,
+        |aes_key: &crypt::AesKey| decrypt_asset_with_aes_key(aes_key, asset_contents),
     )
     .await
-    {
-        Ok(decrypted_asset_contents) => Ok(decrypted_asset_contents),
-        Err(crate::feature::asset_crypt::AssetKeyMaterialDecryptionError::NoDecryptionKey) => {
-            if use_latest_md_as_fallback
-                && let Ok((Some(md_contents_latest), _)) = asset_reader::get_only_asset_metadata(
-                    asset_blob_cache.clone(),
-                    api_client,
-                    &asset_name,
-                    true,
-                    None,
-                )
-                .await
-            {
-                // Try again but this time with the latest metadata.
-                // This is important for asset-logs that are shared
-                // later on.
-                return maybe_decrypt_asset_contents(
-                    io,
-                    asset_blob_cache,
-                    asset_keyring,
-                    api_client,
-                    recipient,
-                    asset_contents,
-                    Some(&md_contents_latest),
-                )
-                .await;
-            } else {
-                Err(AssetKeyMaterialDecryptionError::NoDecryptionKey)
-            }
-        }
-        Err(e) => Err(e),
-    }
+    .map(|decrypted| decrypted.unwrap_or_else(|| asset_contents.to_vec()))
 }
 
 // --
@@ -1891,13 +2145,28 @@ pub async fn extract_akm_from_metadata(
             ))
         })?;
 
-        let akm = AssetKeyMaterial::from_metadata_contents(
+        let mut akm = AssetKeyMaterial::from_metadata_contents(
             md_contents,
             recipient,
             sym_key_info,
             enc_key_info,
         )
         .map_err(|e| AkmSelectionError::Abort(e))?;
+        for prev in &mut akm.previous {
+            // Not fatal: only needed for contents that use this key.
+            if let Some(locked) = prev.locked_akms.iter().find(|l| &l.recipient == recipient) {
+                prev.aes_key = get_symmetric_key_ez(
+                    io,
+                    asset_blob_cache.clone(),
+                    asset_keyring.clone(),
+                    &api_client,
+                    &locked.to_recipient_key_info(),
+                )
+                .await
+                .ok()
+                .map(|sym_key_info| sym_key_info.aes_key);
+            }
+        }
 
         Ok(Some(akm))
     } else {

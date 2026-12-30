@@ -188,6 +188,8 @@ pub enum Cmd {
     AssetCryptLock(AssetCryptLockCmd),
     /// Recover enc/dec & signing keys
     AssetCryptRecover(AssetCryptRecoverCmd),
+    /// Migrate encrypted assets to P-384
+    AssetCryptMigrate(AssetCryptMigrateCmd),
     /// Launch an asset-based app in the browser
     AssetApp(AssetAppCmd),
     /// List permissions
@@ -967,6 +969,18 @@ pub struct AssetCryptRecipientsCmd {
 pub struct AssetCryptRecoverCmd {
     /// Key ID
     pub enc_key_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AssetCryptMigrateCmd {
+    /// Only migrate assets with this prefix
+    pub prefix: Option<String>,
+    /// Report what would be migrated without making changes
+    pub dry_run: bool,
+    /// Redact older revisions of blobs that use the old encryption
+    pub redact: bool,
+    /// Redact log entries that use the old encryption
+    pub redact_logs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1867,7 +1881,15 @@ pub fn build(mut r: ResolvedCmdSpec) -> Result<Cmd, ParseError> {
         "asset-crypt-unlock" => Cmd::AssetCryptUnlock(AssetCryptUnlockCmd {
             enc_key_id: r.opt_take(0),
         }),
-        "asset-crypt-recover" => Cmd::AssetCryptRecover(AssetCryptRecoverCmd { enc_key_id: None }),
+        "asset-crypt-recover" => Cmd::AssetCryptRecover(AssetCryptRecoverCmd {
+            enc_key_id: r.opt_take(0),
+        }),
+        "asset-crypt-migrate" => Cmd::AssetCryptMigrate(AssetCryptMigrateCmd {
+            prefix: r.opt_take(0),
+            dry_run: r.opts.bool("dry"),
+            redact: r.opts.bool("redact"),
+            redact_logs: r.opts.bool("redact_logs"),
+        }),
         "inbox-setup" => Cmd::InboxSetup,
 
         //

@@ -28,7 +28,7 @@ use crate::{
     asset_async_writer,
     asset_cache::AssetBlobCache,
     asset_editor, asset_helper, asset_reader, asset_sync, chat, clipboard, cmd, cmd_registry,
-    config, crypt, ctrlc_handler,
+    config, ctrlc_handler,
     db::{self, LogEntryRetentionPolicy},
     feature::{
         access,
@@ -2523,17 +2523,20 @@ pub async fn process_cmd(
                                 }
                             };
                             if let Some(akm_info) = &akm_info {
-                                let enc_content =
-                                    crypt::EncryptedContent::from_bytes(&asset_contents).unwrap();
-                                (
-                                    crypt::decrypt_content(
-                                        &enc_content,
-                                        &akm_info.unlocked_akm.sym_key_info.aes_key,
-                                    )
-                                    .unwrap(),
-                                    asset_entry,
-                                    Some(akm_info.clone()),
-                                )
+                                match akm_info.decrypt(&asset_contents) {
+                                    Ok(decrypted) => {
+                                        (decrypted, asset_entry, Some(akm_info.clone()))
+                                    }
+                                    Err(e) => {
+                                        errorln!(
+                                            io,
+                                            "failed to decrypt asset '{}': {}",
+                                            asset_name,
+                                            e
+                                        );
+                                        return ProcessCmdResult::loop_next();
+                                    }
+                                }
                             } else {
                                 (asset_contents.to_vec(), asset_entry, None)
                             }
@@ -3139,7 +3142,7 @@ pub async fn process_cmd(
                         let (decrypted_asset_contents, asset_entry) = match fetch_res {
                             Ok(asset_reader::AssetFetchResult {
                                 data: asset_contents,
-                                metadata: Some(md_contents),
+                                metadata: md_contents,
                                 asset: asset_info,
                             }) => {
                                 let (base_name, rev_id) = asset_helper::split_asset_rev(asset_name);
@@ -3155,7 +3158,7 @@ pub async fn process_cmd(
                                         .as_ref(),
                                     base_name,
                                     asset_contents,
-                                    Some(&md_contents),
+                                    md_contents.as_deref(),
                                     // Older revisions may need the latest
                                     // metadata to decrypt.
                                     rev_id.is_some(),
@@ -3176,11 +3179,6 @@ pub async fn process_cmd(
                                     }
                                 }
                             }
-                            Ok(asset_reader::AssetFetchResult {
-                                data: asset_contents,
-                                metadata: None,
-                                asset: asset_info,
-                            }) => (asset_contents.clone(), asset_info),
                             Err(e) => {
                                 match e {
                                     asset_reader::GetAssetError::AccessDenied => {
@@ -3519,17 +3517,13 @@ pub async fn process_cmd(
                             }
                         };
                         if let Some(akm_info) = &akm_info {
-                            let enc_content =
-                                crypt::EncryptedContent::from_bytes(&asset_contents).unwrap();
-                            (
-                                crypt::decrypt_content(
-                                    &enc_content,
-                                    &akm_info.unlocked_akm.sym_key_info.aes_key,
-                                )
-                                .unwrap(),
-                                asset_entry,
-                                Some(akm_info.clone()),
-                            )
+                            match akm_info.decrypt(&asset_contents) {
+                                Ok(decrypted) => (decrypted, asset_entry, Some(akm_info.clone())),
+                                Err(e) => {
+                                    errorln!(io, "failed to decrypt asset '{}': {}", asset_name, e);
+                                    return ProcessCmdResult::loop_next();
+                                }
+                            }
                         } else {
                             (asset_contents.to_vec(), asset_entry, None)
                         }
@@ -6081,6 +6075,46 @@ pub async fn process_cmd(
                 asset_keyring_locked.forget_decrypt_key(&rec_key_id);
             } else {
                 asset_keyring_locked.forget_all();
+            }
+            ProcessCmdResult::loop_next()
+        }
+        cmd::Cmd::AssetCryptMigrate(cmd::AssetCryptMigrateCmd {
+            prefix,
+            dry_run,
+            redact,
+            redact_logs,
+        }) => {
+            if !session_check_unrestricted(io, session, "/asset-crypt-migrate") {
+                return ProcessCmdResult::loop_next();
+            }
+            let username = if let Some(account) = session.account.as_ref() {
+                account.username.clone()
+            } else {
+                errorln!(io, "{}", ASSET_ACCOUNT_REQ_MSG);
+                return ProcessCmdResult::loop_next();
+            };
+            let options = crate::feature::asset_crypt_migrate::MigrateOptions {
+                prefix: prefix
+                    .as_deref()
+                    .map(|prefix| asset_helper::expand_asset_name(prefix, &session.account)),
+                dry_run,
+                redact,
+                redact_logs,
+            };
+            let (_interrupt_guard, interrupt) = ctrlc_handler.interrupt_notify();
+            if let Err(e) = crate::feature::asset_crypt_migrate::migrate(
+                io,
+                asset_blob_cache.clone(),
+                session.asset_keyring.clone(),
+                &api_client,
+                &username,
+                &options,
+                interrupt,
+            )
+            .await
+            {
+                errorln!(io, "{}", e);
+                return ProcessCmdResult::loop_next().with_error(true);
             }
             ProcessCmdResult::loop_next()
         }

@@ -13,6 +13,7 @@ use crate::api::types::asset::{
     AssetRevision, AssetRevisionGetArg, AssetRevisionGetError, EntryRef,
 };
 use crate::asset_cache::{AssetBlobCache, DownloadAssetError};
+use crate::asset_helper;
 use crate::feature::access::{self, AccessRequest, Perm};
 use crate::feature::asset_crypt::AkmSelectionError;
 use crate::feature::{
@@ -20,7 +21,6 @@ use crate::feature::{
     asset_keyring::AssetKeyring,
 };
 use crate::io::Io;
-use crate::{asset_helper, crypt};
 
 // --
 
@@ -439,15 +439,12 @@ pub async fn get_decrypted_asset_and_metadata(
                 }
             };
             if let Some(akm_info) = &akm_info {
-                let enc_content = crypt::EncryptedContent::from_bytes(&asset_contents).unwrap();
-                Ok((
-                    crypt::decrypt_content(
-                        &enc_content,
-                        &akm_info.unlocked_akm.sym_key_info.aes_key,
-                    )
-                    .unwrap(),
-                    asset_entry,
-                ))
+                match akm_info.decrypt(&asset_contents) {
+                    Ok(decrypted) => Ok((decrypted, asset_entry)),
+                    Err(e) => Err(GetDecryptedAssetError::Akm(AkmSelectionError::Abort(
+                        format!("cannot decrypt contents: {}", e),
+                    ))),
+                }
             } else {
                 Ok((asset_contents.to_vec(), asset_entry))
             }

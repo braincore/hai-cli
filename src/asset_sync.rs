@@ -1815,54 +1815,62 @@ async fn sync_down_entries_inner(
                     None
                 };
 
-            let (decrypted_data_contents_temp_file, decrypted_hash) =
-                if let Some(data_contents_temp_file) = data_contents_temp_file.as_ref()
-                    && let Some(metadata_contents) = metadata_contents.as_deref()
-                    && let Ok(rec_key_info) = asset_crypt::parse_metadata_for_encryption_info(
-                        &metadata_contents,
-                        recipient.as_ref(),
-                    )
+            let (decrypted_data_contents_temp_file, decrypted_hash) = if let Some(
+                data_contents_temp_file,
+            ) =
+                data_contents_temp_file.as_ref()
+            {
+                let in_path = data_contents_temp_file.path();
+                let decrypted_asset_contents_temp_file =
+                    asset_reader::create_empty_temp_file(&source.asset_name, None, None)
+                        .expect("failed to create temp data file");
+                let out_path = decrypted_asset_contents_temp_file.path();
+                let is_revision = source.iter_info.is_none();
+                match asset_crypt::decrypt_revision(
+                    &io,
+                    asset_blob_cache,
+                    asset_keyring,
+                    &api_client,
+                    recipient.as_ref(),
+                    &source.asset_name,
+                    file_has_encrypted_header(in_path),
+                    metadata_contents.as_deref(),
+                    is_revision,
+                    |aes_key: &crypt::AesKey| crypt::decrypt_file(in_path, out_path, aes_key),
+                )
+                .await
                 {
-                    let in_path = data_contents_temp_file.path();
-                    let decrypted_asset_contents_temp_file =
-                        asset_reader::create_empty_temp_file(&source.asset_name, None, None)
-                            .expect("failed to create temp data file");
-                    let decrypted_asset_contents_temp_path =
-                        decrypted_asset_contents_temp_file.path();
-
-                    match asset_crypt::get_symmetric_key_ez(
-                        &io,
-                        asset_blob_cache,
-                        asset_keyring,
-                        &api_client,
-                        &rec_key_info,
-                    )
-                    .await
-                    {
-                        Ok(sym_info) => {
-                            crypt::decrypt_file(
-                                in_path,
-                                decrypted_asset_contents_temp_path,
-                                &sym_info.aes_key,
-                            )
-                            .unwrap();
-                            let decrypted_hash = calculate_file_hash(
-                                &decrypted_asset_contents_temp_path.to_string_lossy(),
-                            )
+                    Ok(Some(())) => {
+                        let decrypted_hash = calculate_file_hash(&out_path.to_string_lossy())
                             .await
                             .ok();
-                            (Some(decrypted_asset_contents_temp_file), decrypted_hash)
-                        }
-                        Err(_) => {
-                            tracing::debug!(
-                                asset_name=%source.asset_name,
-                                "sync: failed to get decryption key");
-                            (None, None)
-                        }
+                        (Some(decrypted_asset_contents_temp_file), decrypted_hash)
                     }
-                } else {
-                    (None, None)
-                };
+                    Ok(None) => (None, None),
+                    // Do not pass off ciphertext as the contents nor write out
+                    // decrypted contents that don't match their key.
+                    Err(e)
+                        if is_revision
+                            || matches!(
+                                e,
+                                asset_crypt::AssetKeyMaterialDecryptionError::ContentDecryptionFailed
+                            ) =>
+                    {
+                        return Err(format!(
+                            "failed to decrypt '{}' revision {}: {}",
+                            source.asset_name, source.asset.rev_id, e
+                        ));
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            asset_name=%source.asset_name,
+                            "sync: failed to get decryption key");
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
 
             let data_contents_temp_file =
                 if let Some(decrypted_file) = decrypted_data_contents_temp_file {
@@ -2020,6 +2028,14 @@ async fn sync_down_entries_inner(
     }
 
     (result, failed, reports)
+}
+
+fn file_has_encrypted_header(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|_| asset_crypt::has_encrypted_header(&header))
 }
 
 /// Sets universal xattrs for an asset file.

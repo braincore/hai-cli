@@ -2179,9 +2179,32 @@ add it to the toolbox.
             Slash,
             Cow::Borrowed("asset-crypt-recover"),
             Cow::Borrowed("asset"),
-            Cow::Borrowed(&[]),
+            Cow::Borrowed(&[arg("key-id", Text, Optional)]),
             Doc::new("Recover asset encryption keys using your recovery code"),
         )
+        .for_audience(Audience::UserOnly)
+        .with_traits(Traits::NONE.authed().assets().interactive()),
+    ),
+    Entry::Cmd(
+        cmd(
+            Slash,
+            Cow::Borrowed("asset-crypt-migrate"),
+            Cow::Borrowed("asset"),
+            Cow::Borrowed(&[arg("prefix", AssetPrefix, Optional)]),
+            Doc::new("Migrate encrypted assets to P-384")
+                .more("Safe to interrupt and re-run. Migrates all asset pools unless a prefix is set"),
+        )
+        .with_opts(&[
+            flag("dry", "Report what would be migrated without making changes"),
+            flag(
+                "redact",
+                "Permanently redact older revisions that use the old encryption (excludes logs)",
+            ),
+            flag(
+                "redact_logs",
+                "Permanently redact log entries that use the old encryption",
+            ),
+        ])
         .for_audience(Audience::UserOnly)
         .with_traits(Traits::NONE.authed().assets().interactive()),
     ),
