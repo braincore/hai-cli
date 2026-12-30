@@ -228,74 +228,27 @@ pub async fn asset_blob_cache_get_asset_contents(
     }
 }
 
-/// WARNING: Cached entries are never invalidated. Only use for assets that
-/// don't change (e.g. `sign_<key_id>.pub`) or where stale data is acceptable.
+/// Gets the data and metadata contents of an already-fetched entry.
 ///
-/// If `access` is None, no access checks are performed.
-pub async fn get_asset_using_cache(
+/// WARNING: Does not check access.
+async fn get_entry_contents(
     asset_blob_cache: Arc<AssetBlobCache>,
     api_client: &HaiClient,
-    asset_name: &str,
-    bad_name_ok: bool,
-    access: Option<&[&Perm]>,
-) -> Result<(Vec<u8>, AssetEntry), GetAssetError> {
-    let asset_entry = match asset_blob_cache.get_entry_cache(asset_name).await {
-        Some(entry) => {
-            // Just because an entry is in the cache doesn't mean the caller
-            // has access to it. Re-check access.
-            check_entry_access(api_client, access, &entry, false)
-                .await
-                .into_get_asset_result()?;
-            entry.clone()
-        }
-        None => {
-            let asset_entry =
-                get_asset_entry_checked(api_client, asset_name, bad_name_ok, access, false)
-                    .await?
-                    .entry;
-            asset_blob_cache
-                .insert_entry_cache(asset_entry.clone())
-                .await;
-            asset_entry
-        }
-    };
-    if let Some(data_url) = asset_entry.asset.url.as_ref()
-        && let Some(hash) = asset_entry.asset.hash.as_ref()
+    entry: &AssetEntry,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), GetAssetError> {
+    let data_contents = if let Some(data_url) = entry.asset.url.as_ref()
+        && let Some(hash) = entry.asset.hash.as_ref()
     {
-        let data_contents =
-            asset_blob_cache_get_asset_contents(asset_blob_cache, api_client, data_url, hash)
-                .await?;
-        Ok((data_contents, asset_entry))
+        asset_blob_cache_get_asset_contents(asset_blob_cache.clone(), api_client, data_url, hash)
+            .await?
     } else {
-        Err(GetAssetError::BadName)
-    }
-}
-
-/// Like `get_asset_using_cache`, but also returns the metadata contents.
-///
-/// Data and metadata come from the same (possibly cached) entry.
-///
-/// If `access` is None, no access checks are performed.
-pub async fn get_asset_and_metadata_using_cache(
-    asset_blob_cache: Arc<AssetBlobCache>,
-    api_client: &HaiClient,
-    asset_name: &str,
-    bad_name_ok: bool,
-    access: Option<&[&Perm]>,
-) -> Result<(Vec<u8>, Option<Vec<u8>>, AssetEntry), GetAssetError> {
-    let (data_contents, asset_entry) = get_asset_using_cache(
-        asset_blob_cache.clone(),
-        api_client,
-        asset_name,
-        bad_name_ok,
-        access,
-    )
-    .await?;
+        return Err(GetAssetError::BadName);
+    };
     let metadata_contents = if let Some(AssetMetadataInfo {
         url: Some(metadata_url),
         hash: Some(metadata_hash),
         ..
-    }) = asset_entry.metadata.as_ref()
+    }) = entry.metadata.as_ref()
     {
         Some(
             asset_blob_cache_get_asset_contents(
@@ -309,7 +262,52 @@ pub async fn get_asset_and_metadata_using_cache(
     } else {
         None
     };
-    Ok((data_contents, metadata_contents, asset_entry))
+    Ok((data_contents, metadata_contents))
+}
+
+/// Like `get_asset_and_metadata`, but avoids fetching the entry if cached.
+///
+/// WARNING: Cached entries are only refreshed if their contents can't be
+/// downloaded; content links expire periodically (24hr at this time). Only use
+/// for assets that don't change (e.g. `sign_<key_id>.pub`) or where stale data
+/// is acceptable.
+///
+/// Data and metadata come from the same (possibly cached) entry.
+///
+/// If `access` is None, no access checks are performed.
+pub async fn get_asset_and_metadata_using_cache(
+    asset_blob_cache: Arc<AssetBlobCache>,
+    api_client: &HaiClient,
+    asset_name: &str,
+    bad_name_ok: bool,
+    access: Option<&[&Perm]>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>, AssetEntry), GetAssetError> {
+    if let Some(entry) = asset_blob_cache.get_entry_cache(asset_name).await {
+        // Just because an entry is in the cache doesn't mean the caller
+        // has access to it. Re-check access.
+        check_entry_access(api_client, access, &entry, false)
+            .await
+            .into_get_asset_result()?;
+        match get_entry_contents(asset_blob_cache.clone(), api_client, &entry).await {
+            Ok((data_contents, metadata_contents)) => {
+                return Ok((data_contents, metadata_contents, entry));
+            }
+            // If the asset_blob_cache evicted the contents, the blob refetch
+            // may also fail if the content link expired (expected behavior,
+            // ~24hr). This branch falls through so entry can be refetched.
+            Err(GetAssetError::DataFetchFailed(DataFetchFailure::Unexpected)) => {
+                tracing::debug!(%asset_name, "cached entry download failed; refreshing entry");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let entry = get_asset_entry_checked(api_client, asset_name, bad_name_ok, access, false)
+        .await?
+        .entry;
+    asset_blob_cache.insert_entry_cache(entry.clone()).await;
+    let (data_contents, metadata_contents) =
+        get_entry_contents(asset_blob_cache, api_client, &entry).await?;
+    Ok((data_contents, metadata_contents, entry))
 }
 
 /// WARNING: Does not check access, see `get_asset_entry_checked`.
@@ -359,35 +357,12 @@ pub async fn get_asset_and_metadata(
     bad_name_ok: bool,
     access: Option<&[&Perm]>,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, AssetEntry), GetAssetError> {
-    let asset_get_res =
-        get_asset_entry_checked(api_client, asset_name, bad_name_ok, access, false).await?;
-    let data_contents = if let Some(data_url) = asset_get_res.entry.asset.url.as_ref()
-        && let Some(hash) = asset_get_res.entry.asset.hash.as_ref()
-    {
-        asset_blob_cache_get_asset_contents(asset_blob_cache.clone(), api_client, data_url, hash)
-            .await?
-    } else {
-        return Err(GetAssetError::BadName);
-    };
-    let metadata_contents = if let Some(AssetMetadataInfo {
-        url: Some(metadata_url),
-        hash: Some(metadata_hash),
-        ..
-    }) = asset_get_res.entry.metadata.as_ref()
-    {
-        Some(
-            asset_blob_cache_get_asset_contents(
-                asset_blob_cache,
-                api_client,
-                metadata_url,
-                metadata_hash,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    Ok((data_contents, metadata_contents, asset_get_res.entry))
+    let entry = get_asset_entry_checked(api_client, asset_name, bad_name_ok, access, false)
+        .await?
+        .entry;
+    let (data_contents, metadata_contents) =
+        get_entry_contents(asset_blob_cache, api_client, &entry).await?;
+    Ok((data_contents, metadata_contents, entry))
 }
 
 pub enum GetDecryptedAssetError {

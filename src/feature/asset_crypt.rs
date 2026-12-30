@@ -780,7 +780,16 @@ pub async fn get_encryption_key(
         }
     };
 
-    match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
+    // Safe to cache only if name includes key ID. Otherwise, it could change
+    // on key rotation.
+    match get_key(
+        asset_blob_cache.clone(),
+        api_client,
+        &key_path,
+        key_id.is_some(),
+    )
+    .await
+    {
         Ok((key_contents, key_id, md_json, _entry)) => {
             let recipient_pub = parse_encryption_public_key(&key_contents, &md_json)?;
             if recipient_pub.key_id_hex() == key_id {
@@ -824,7 +833,16 @@ pub async fn get_verifying_key(
             }
         }
     };
-    match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
+    // Safe to cache only if name includes key ID. Otherwise, it could change
+    // on key rotation.
+    match get_key(
+        asset_blob_cache.clone(),
+        api_client,
+        &key_path,
+        key_id.is_some(),
+    )
+    .await
+    {
         Ok((key_contents, key_id, md_json, _entry)) => {
             let verifying_key = parse_verifying_key(&key_contents, &md_json)?;
             if verifying_key.key_id_hex() == key_id {
@@ -1235,7 +1253,8 @@ pub async fn get_encrypted_decryption_key(
             format!(".keys/enc_{}.key", rec_key_id_parts.key_id)
         }
     };
-    match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
+    // Do not cache b/c key can change (name is ID-less).
+    match get_key(asset_blob_cache.clone(), api_client, &key_path, false).await {
         Ok((key_contents, _key_id, md_json, _entry)) => {
             let algorithm = encryption_algorithm_from_metadata(&md_json)?;
             crypt::EncryptedEncryptionKey::from_bytes(algorithm, &key_contents)
@@ -1271,7 +1290,8 @@ pub async fn get_encrypted_signing_key(
             format!(".keys/sign_{}.key", rec_key_id_parts.key_id)
         }
     };
-    match get_key(asset_blob_cache.clone(), api_client, &key_path).await {
+    // Do not cache b/c key can change (name is ID-less).
+    match get_key(asset_blob_cache.clone(), api_client, &key_path, false).await {
         Ok((key_contents, _key_id, md_json, _entry)) => {
             let algorithm = signing_algorithm_from_metadata(&md_json)?;
             crypt::EncryptedSigningKey::from_bytes(algorithm, &key_contents)
@@ -1347,7 +1367,9 @@ pub enum GetKeyError {
 /// # Arguments
 /// * `asset_blob_cache` - An instance of AssetBlobCache for caching assets.
 /// * `api_client` - An instance of HaiClient to interact with the API.
-/// * `key_id` - Optional key ID to specify a particular key.
+/// * `key_path` - Asset name of the key.
+/// * `use_cache` - Whether a cached entry may be used. Only set for public
+///   keys whose name includes the key ID, since their contents don't change.
 ///
 /// # Returns
 /// A Result containing an Option with a tuple of key data, key ID, metadata JSON,
@@ -1357,10 +1379,22 @@ pub async fn get_key(
     asset_blob_cache: Arc<AssetBlobCache>,
     api_client: &HaiClient,
     key_path: &str,
+    use_cache: bool,
 ) -> Result<(Vec<u8>, String, serde_json::Value, AssetEntry), GetKeyError> {
-    match asset_reader::get_asset_and_metadata(asset_blob_cache, &api_client, &key_path, true, None)
+    let res = if use_cache {
+        asset_reader::get_asset_and_metadata_using_cache(
+            asset_blob_cache,
+            api_client,
+            key_path,
+            true,
+            None,
+        )
         .await
-    {
+    } else {
+        asset_reader::get_asset_and_metadata(asset_blob_cache, api_client, key_path, true, None)
+            .await
+    };
+    match res {
         Ok((data_contents, Some(md_contents), entry)) => {
             // The key may belong to another user, so don't trust its metadata
             // to be well-formed.

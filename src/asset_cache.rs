@@ -20,8 +20,8 @@ pub struct AssetBlobCache {
     disable_cache: bool,
     max_cache_size_bytes: Option<u64>, // None = unlimited
     /// HACK: Memory-leak cache (no eviction) for a few rare cases (signature
-    /// verification key). Will refactor in the future likely to a separate
-    /// cache.
+    /// verification key & encryption public key). Will refactor in the future
+    /// likely to a separate cache.
     entry_cache: Arc<Mutex<HashMap<String, crate::api::types::asset::AssetEntry>>>,
 }
 
