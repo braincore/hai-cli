@@ -86,6 +86,30 @@ pub async fn asset_crypt_setup(
                 "║  Asset encryption key already exists at:                     ║"
             );
             outln!(io, "║  {:<60}║", pub_key_path);
+            outln!(io, "║  {:<60}║", "");
+            // Report whether rotation is necessary to move off X25519.
+            let algorithm = parse_key_metadata(enc_key_md_contents.as_deref())
+                .and_then(|md_json| encryption_algorithm_from_metadata(&md_json));
+            let rotation_status: &[&str] = match algorithm {
+                Ok(crypt::EncryptionAlgorithm::X25519) => &[
+                    "ROTATION NECESSARY: Your key uses X25519, which is",
+                    "deprecated. Rotating will upgrade you to P-384.",
+                    "",
+                    "Afterwards, run /asset-crypt-migrate to migrate existing",
+                    "assets. See the .redact and .redact_logs options to clear",
+                    "revision history.",
+                ],
+                Ok(crypt::EncryptionAlgorithm::EcdhP384) => {
+                    &["Rotation is optional: your key already uses P-384."]
+                }
+                Err(_) => &[
+                    "Could not determine your key's algorithm, so it's unknown",
+                    "whether rotation is necessary to upgrade to P-384.",
+                ],
+            };
+            for line in rotation_status {
+                outln!(io, "║  {:<60}║", line);
+            }
             outln!(
                 io,
                 "║                                                              ║"
