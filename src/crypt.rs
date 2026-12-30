@@ -5,8 +5,9 @@
 //! that Curve25519 is broken/weakened. See `suite_p384` for P-384 primitives
 //! and `keys` for working in a scheme-agnostic fashion.
 //!
-//! This crate implements X25519 for key exchange, Ed25519 for digital
-//! signatures, and AES-GCM for symmetric encryption.
+//! This module implements AES-GCM for symmetric encryption. It also implements
+//! X25519 for key exchange and Ed25519 for digital signatures, which are only
+//! kept for existing keys. New keys are always P-384.
 //!
 //! It includes password-based protection for secret keys using Argon2id and
 //! AES-GCM.
@@ -246,16 +247,16 @@ impl EncryptedAesKey {
 /// Generates a complete cryptographic key bundle for a user or entity.
 ///
 /// Creates both encryption and signing keypairs needed for secure communication:
-/// - **X25519 keypair**: For ECDH key agreement and receiving encrypted AES keys
-/// - **Ed25519 keypair**: For creating and verifying digital signatures
+/// - **ECDH P-384 keypair**: For ECDH key agreement and receiving encrypted AES keys
+/// - **ECDSA P-384 keypair**: For creating and verifying digital signatures
 ///
 /// # Returns
 ///
 /// A [`KeyBundle`] containing:
-/// - `encryption_secret`: X25519 private key (keep secret!)
-/// - `encryption_public`: X25519 public key (share with others)
-/// - `signing_key`: Ed25519 private signing key (keep secret!)
-/// - `verifying_key`: Ed25519 public verification key (share with others)
+/// - `encryption_secret`: ECDH P-384 private key (keep secret!)
+/// - `encryption_public`: ECDH P-384 public key (share with others)
+/// - `signing_key`: ECDSA P-384 private signing key (keep secret!)
+/// - `verifying_key`: ECDSA P-384 public verification key (share with others)
 ///
 /// # Security
 ///
@@ -286,7 +287,7 @@ impl EncryptedAesKey {
 /// 5. **Signing**: Use `signing_key` to sign messages you send
 /// 6. **Verification**: Others use `verifying_key` to verify your signatures
 pub fn generate_key_bundle() -> KeyBundle {
-    generate_key_bundle_for(EncryptionAlgorithm::X25519, SigningAlgorithm::Ed25519)
+    generate_key_bundle_for(EncryptionAlgorithm::EcdhP384, SigningAlgorithm::EcdsaP384)
 }
 
 /// Generates a key bundle using specific algorithms.
@@ -1853,8 +1854,8 @@ mod tests {
     #[test]
     fn test_key_generation() {
         let bundle = generate_key_bundle();
-        assert_eq!(bundle.encryption_public.to_bytes().len(), 32);
-        assert_eq!(bundle.verifying_key.to_bytes().len(), 32);
+        assert_eq!(bundle.encryption_public.to_bytes().len(), 49);
+        assert_eq!(bundle.verifying_key.to_bytes().len(), 49);
     }
 
     #[test]

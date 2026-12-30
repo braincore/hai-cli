@@ -294,9 +294,12 @@ mod tests {
         let bundle = generate_key_bundle();
         assert_eq!(
             bundle.encryption_public.algorithm(),
-            EncryptionAlgorithm::X25519
+            EncryptionAlgorithm::EcdhP384
         );
-        assert_eq!(bundle.verifying_key.algorithm(), SigningAlgorithm::Ed25519);
+        assert_eq!(
+            bundle.verifying_key.algorithm(),
+            SigningAlgorithm::EcdsaP384
+        );
     }
 
     #[test]

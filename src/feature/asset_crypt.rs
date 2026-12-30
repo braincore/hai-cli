@@ -2313,30 +2313,32 @@ pub async fn sign_message(
     message: &[u8],
 ) -> Result<(String, Vec<u8>), SignMessageError> {
     // Fetch signing public key
+    //
+    // WARNING: Unlike verification, do not cache the signing key. In the rare
+    // event of key rotation, we want to use the latest signing key.
     let verifying_key_asset_name = format!("/{username}/.keys/sign.pub");
-    let (verifying_key_pub_data, verifying_key_md) =
-        match asset_reader::get_asset_and_metadata_using_cache(
-            asset_blob_cache.clone(),
-            &api_client,
-            &verifying_key_asset_name,
-            true,
-            None,
-        )
-        .await
-        {
-            Ok((data, md_contents, _entry)) => (data, md_contents),
-            Err(e) => match e {
-                GetAssetError::AccessDenied => {
-                    return Err(SignMessageError::KeyNotFound);
-                }
-                GetAssetError::BadName => {
-                    return Err(SignMessageError::KeyNotFound);
-                }
-                GetAssetError::DataFetchFailed(_failure) => {
-                    return Err(SignMessageError::FetchFailed);
-                }
-            },
-        };
+    let (verifying_key_pub_data, verifying_key_md) = match asset_reader::get_asset_and_metadata(
+        asset_blob_cache.clone(),
+        &api_client,
+        &verifying_key_asset_name,
+        true,
+        None,
+    )
+    .await
+    {
+        Ok((data, md_contents, _entry)) => (data, md_contents),
+        Err(e) => match e {
+            GetAssetError::AccessDenied => {
+                return Err(SignMessageError::KeyNotFound);
+            }
+            GetAssetError::BadName => {
+                return Err(SignMessageError::KeyNotFound);
+            }
+            GetAssetError::DataFetchFailed(_failure) => {
+                return Err(SignMessageError::FetchFailed);
+            }
+        },
+    };
 
     let verifying_key = parse_key_metadata(verifying_key_md.as_deref())
         .and_then(|md_json| parse_verifying_key(&verifying_key_pub_data, &md_json))
@@ -2381,6 +2383,8 @@ pub async fn verify_signature(
     // Fetch signing public key
     let (username, signing_key_id) =
         parse_signer_key_id(signer_key_id).map_err(|_e| VerifySignatureError::InvalidKey)?;
+    // Cache is important due to high-frequency use cases for signature
+    // verification (asset-logs). Safe to cache since name includes key ID.
     let verifying_key_asset_name = format!("/{username}/.keys/sign_{signing_key_id}.pub");
     let (verifying_key_pub_data, verifying_key_md) =
         match asset_reader::get_asset_and_metadata_using_cache(
