@@ -6742,7 +6742,7 @@ pub async fn process_cmd(
                     let date_only = naive_datetime.format("%Y-%m-%d").to_string();
                     whois_lines.push(format!("Joined: {}", date_only));
 
-                    match asset_reader::get_asset_using_cache(
+                    match asset_reader::get_asset_and_metadata(
                         asset_blob_cache.clone(),
                         &api_client,
                         &format!("/{}/profile.json", username),
@@ -6755,7 +6755,7 @@ pub async fn process_cmd(
                     )
                     .await
                     {
-                        Ok((contents, _entry)) => match parse_profile(&contents) {
+                        Ok((contents, _md_contents, _entry)) => match parse_profile(&contents) {
                             Some(p) => {
                                 if let Some(name) = &p.name {
                                     whois_lines.push(format!("Name: {}", name));

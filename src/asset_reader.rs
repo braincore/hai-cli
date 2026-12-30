@@ -228,6 +228,9 @@ pub async fn asset_blob_cache_get_asset_contents(
     }
 }
 
+/// WARNING: Cached entries are never invalidated. Only use for assets that
+/// don't change (e.g. `sign_<key_id>.pub`) or where stale data is acceptable.
+///
 /// If `access` is None, no access checks are performed.
 pub async fn get_asset_using_cache(
     asset_blob_cache: Arc<AssetBlobCache>,
