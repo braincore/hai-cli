@@ -5904,7 +5904,7 @@ pub async fn process_cmd(
                 Ok((enc_key_id, sign_key_id, recovery_code)) => {
                     api_client
                         .asset_folder_create(api::types::asset::AssetFolderCreateArg {
-                            name: "keys".to_string(),
+                            name: ".keys".to_string(),
                         })
                         .await
                         .map_err(|e| {
@@ -5913,7 +5913,7 @@ pub async fn process_cmd(
                         .ok();
                     api_client
                         .asset_folder_create(api::types::asset::AssetFolderCreateArg {
-                            name: format!("/{}/keys", username),
+                            name: format!("/{}/.keys", username),
                         })
                         .await
                         .map_err(|e| {
