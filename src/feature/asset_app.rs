@@ -7,6 +7,7 @@ use crate::api::client::HaiClient;
 use crate::asset_cache::AssetBlobCache;
 use crate::asset_helper;
 use crate::feature::gateway;
+use crate::feature::gateway_origin::{GATEWAY_HOST_ENV_VAR, GatewayHost, PublicOrigin};
 use crate::io::{Io, Out};
 use crate::repl_remote::ReplRemote;
 use crate::session::SessionState;
@@ -64,11 +65,8 @@ pub async fn start_app_and_launch_browser(
             .iter()
             .find(|g| g.service_name == prog_asset_name && (!is_task_mode_step || g.is_task_step))
         {
-            let final_url = get_launch_url(
-                &gateway_info.addr,
-                &gateway_info.launch_tokens,
-                target_asset_name.as_deref(),
-            );
+            let final_url =
+                get_launch_url(&gateway_info.launch_tokens, target_asset_name.as_deref());
             outln!(io, "Reusing existing gateway. Asset app URL: {}", final_url);
             if !skip_browser_launch {
                 outln!(io, "Opening asset app in browser");
@@ -161,6 +159,24 @@ pub async fn start_app(
     gateway::LaunchTokens,
     String,
 )> {
+    let gateway_host = match GatewayHost::from_env() {
+        Ok(gateway_host) => gateway_host,
+        Err(e) => {
+            errorln!(io, "{}", e);
+            return None;
+        }
+    };
+    // Do not allow proxy of vite websocket when the gateway host is public
+    // since it's only intended for development.
+    if local_dev_path.is_some() && gateway_host.is_public() {
+        errorln!(
+            io,
+            "dev mode is not available when {} is set",
+            GATEWAY_HOST_ENV_VAR
+        );
+        return None;
+    }
+
     // If local_dev_path set, launches a vite dev server (`npm run dev`) in the
     // provided project directory on a free port.
     let vite_proxy = if let Some(vite_project_path) = local_dev_path {
@@ -197,11 +213,14 @@ pub async fn start_app(
         None,
         &prog_asset_name,
         vite_proxy,
+        &gateway_host,
     )
     .await
-    {
-        let final_url = get_launch_url(&addr, &launch_tokens, target_asset_name);
-        let final_perm_gate_url = get_launch_url(&perm_addr, &perm_gate_launch_tokens, None);
+    .inspect_err(|e| {
+        errorln!(io, "failed to launch gateway: {}", e);
+    }) {
+        let final_url = get_launch_url(&launch_tokens, target_asset_name);
+        let final_perm_gate_url = get_launch_url(&perm_gate_launch_tokens, None);
         Some((
             final_url,
             addr,
@@ -305,22 +324,20 @@ async fn launch_vite_dev_server(
 
 /// URL of the asset-app itself. Requires the browser to have the auth cookie,
 /// so use `get_launch_url` for a URL to open.
-pub fn get_asset_app_url(ws_addr: &SocketAddr, prog_asset_name: &str) -> String {
-    let localhost_addr = format!("localhost:{}", ws_addr.port());
+pub fn get_asset_app_url(public_origin: &PublicOrigin, prog_asset_name: &str) -> String {
     if asset_helper::get_public_asset_url(prog_asset_name).is_some() {
-        format!("http://{}{}", localhost_addr, prog_asset_name)
+        public_origin.mk_url(prog_asset_name)
     } else {
-        format!("http://{}/~/{}", localhost_addr, prog_asset_name)
+        public_origin.mk_url(&format!("/~/{}", prog_asset_name))
     }
 }
 
 /// One-time URL that authenticates the browser and forwards to the asset-app.
 fn get_launch_url(
-    ws_addr: &SocketAddr,
     launch_tokens: &gateway::LaunchTokens,
     target_asset_name: Option<&str>,
 ) -> String {
-    let launch_url = launch_tokens.mint_url(ws_addr, gateway::LAUNCH_TOKEN_TTL);
+    let launch_url = launch_tokens.mint_url(gateway::LAUNCH_TOKEN_TTL);
     match target_asset_name {
         Some(target) => {
             let encoded_target = urlencoding::encode(target)

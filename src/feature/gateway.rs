@@ -24,6 +24,7 @@ use crate::feature::access::{
     self, AccessRequest, AssetPerm, AssetPrefixPerm, Perm, PermCheckError,
 };
 use crate::feature::asset_crypt::{EncryptKeyInfo, VerifyingKeyInfo};
+use crate::feature::gateway_origin::{GatewayHost, PublicOrigin};
 use crate::feature::{kernel, opengraph};
 use crate::session::{self, CmdInputReply};
 use crate::{
@@ -66,12 +67,25 @@ fn encode_cookie_name_suffix(asset_app_name: &str, username: Option<&str>) -> St
 /// critical that all cookies are HTTP_ONLY and that they're namespaced at the
 /// cookie-name level to avoid collisions (worse, assumption of another app's
 /// permissions).
-fn auth_cookie_name(service_name: &str, username: Option<&str>, port: u16) -> String {
+///
+/// Public gateways have their own hostnames, but a sibling subdomain could
+/// still set a cookie for the shared parent domain. Browsers prevent that for
+/// names with the `__Host-` prefix.
+fn auth_cookie_name(
+    service_name: &str,
+    username: Option<&str>,
+    public_origin: &PublicOrigin,
+) -> String {
     format!(
-        "{}_{}_{}",
+        "{}{}_{}_{}",
+        if public_origin.is_public() {
+            "__Host-"
+        } else {
+            ""
+        },
         HAI_TOKEN_COOKIE_NAME,
         encode_cookie_name_suffix(service_name, username),
-        port
+        public_origin.local_port()
     )
 }
 
@@ -132,17 +146,32 @@ const LAUNCH_PATH: &str = "/x/launch";
 pub const LAUNCH_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 const MAX_LAUNCH_TOKENS: usize = 1000;
 
+/// Websocket path prefix (followed by a kernel ID) that proxies to a kernel
+/// spawned by this gateway. Kernels listen on loopback, so this is the only way
+/// to reach them when the browser is on another machine.
+const KERNEL_PATH_PREFIX: &str = "/x/kernel/";
+
 /// Outstanding one-time launch tokens (token -> expiry) of a single gateway.
 ///
 /// A launch token is the only way for a browser to obtain the auth cookie. It
 /// isn't the auth token and cannot be used in place of it.
-#[derive(Debug, Clone, Default)]
-pub struct LaunchTokens(Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>);
+#[derive(Debug, Clone)]
+pub struct LaunchTokens {
+    tokens: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
+    public_origin: PublicOrigin,
+}
 
 impl LaunchTokens {
+    fn new(public_origin: PublicOrigin) -> Self {
+        Self {
+            tokens: Default::default(),
+            public_origin,
+        }
+    }
+
     fn mint(&self, ttl: std::time::Duration) -> String {
         let now = std::time::Instant::now();
-        let mut tokens = self.0.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
         tokens.retain(|_, expiry| now < *expiry);
         // Bound memory usage by evicting oldest tokens.
         if tokens.len() >= MAX_LAUNCH_TOKENS
@@ -162,7 +191,7 @@ impl LaunchTokens {
     ///
     /// Invalidates token immediately after checking.
     fn consume(&self, token: &str) -> bool {
-        self.0
+        self.tokens
             .lock()
             .unwrap()
             .remove(token)
@@ -170,13 +199,9 @@ impl LaunchTokens {
     }
 
     /// Mints a token and returns the URL to launch the gateway's asset-app.
-    pub fn mint_url(&self, addr: &SocketAddr, ttl: std::time::Duration) -> String {
-        format!(
-            "http://localhost:{}{}?token={}",
-            addr.port(),
-            LAUNCH_PATH,
-            self.mint(ttl)
-        )
+    pub fn mint_url(&self, ttl: std::time::Duration) -> String {
+        self.public_origin
+            .mk_url(&format!("{}?token={}", LAUNCH_PATH, self.mint(ttl)))
     }
 }
 
@@ -342,7 +367,6 @@ pub type KernelId = String;
 
 pub struct KernelHandle {
     pub child: tokio::process::Child,
-    #[allow(dead_code)]
     pub port: u16,
     #[allow(dead_code)]
     pub token: String,
@@ -369,6 +393,8 @@ struct HttpRequest {
 }
 
 impl HttpRequest {
+    /// Parses everything up to the body. Intended to be followed by a call to
+    /// `read_body` IFF request authenticates.
     async fn parse(
         stream: &mut BufReader<&mut tokio::net::TcpStream>,
         base_domain: &str,
@@ -407,33 +433,43 @@ impl HttpRequest {
         // Parse subdomain from Host header
         let subdomain = Self::parse_subdomain(headers.get("host").map(|s| s.as_str()), base_domain);
 
-        // Read body if Content-Length is present
-        let body = if let Some(content_length) = headers.get("content-length") {
-            if let Ok(len) = content_length.parse::<usize>() {
-                // Limit body size to prevent memory exhaustion (e.g., 64MB)
-                const MAX_BODY_SIZE: usize = 64 * 1024 * 1024;
-                if len > MAX_BODY_SIZE {
-                    return None;
-                }
-
-                let mut body = vec![0u8; len];
-                stream.read_exact(&mut body).await.ok()?;
-                body
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
         Some(HttpRequest {
             method,
             path,
             query_params,
             headers,
             subdomain,
-            body,
+            body: Vec::new(),
         })
+    }
+
+    /// Reads the body if Content-Length is present.
+    ///
+    /// Only call this for authenticated requests since it buffers the body.
+    ///
+    /// # Returns
+    ///
+    /// `None` if the body is too large or couldn't be read.
+    async fn read_body(
+        &mut self,
+        stream: &mut BufReader<&mut tokio::net::TcpStream>,
+    ) -> Option<()> {
+        // Limit body size to prevent memory exhaustion (e.g., 64MB)
+        const MAX_BODY_SIZE: usize = 64 * 1024 * 1024;
+        let Some(len) = self
+            .headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+        else {
+            return Some(());
+        };
+        if len > MAX_BODY_SIZE {
+            return None;
+        }
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.ok()?;
+        self.body = body;
+        Some(())
     }
 
     fn parse_subdomain(host_header: Option<&str>, base_domain: &str) -> Option<String> {
@@ -740,14 +776,19 @@ impl HttpResponse {
     fn auth_cookie(
         username: Option<&str>,
         service_name: &str,
-        local_addr: &SocketAddr,
+        public_origin: &PublicOrigin,
         token: &str,
     ) -> String {
-        // `Secure` is not set because this is used over localhost
+        // `Secure` is not set for localhost because it's plain http.
         format!(
-            "{}={}; Path=/; HttpOnly; SameSite=Strict",
-            auth_cookie_name(service_name, username, local_addr.port()),
-            token
+            "{}={}; Path=/; HttpOnly; SameSite=Strict{}",
+            auth_cookie_name(service_name, username, public_origin),
+            token,
+            if public_origin.is_public() {
+                "; Secure"
+            } else {
+                ""
+            }
         )
     }
 
@@ -824,6 +865,22 @@ pub struct ViteProxy {
 
 pub const GATEWAY_BASE_PORT: u16 = 1339;
 
+const GATEWAY_PORTS: std::ops::RangeInclusive<u16> = GATEWAY_BASE_PORT..=GATEWAY_BASE_PORT + 99;
+const PERM_GATE_PORT_OFFSET: u16 = 100;
+
+/// Binds to the first free loopback port.
+async fn bind_first_free(ports: impl Iterator<Item = u16>) -> std::io::Result<TcpListener> {
+    for port in ports {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            return Ok(listener);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "no free gateway port",
+    ))
+}
+
 /// Launches a gateway server.
 ///
 /// The gateway server is a bit more complex than a single server. Two separate
@@ -845,6 +902,8 @@ pub const GATEWAY_BASE_PORT: u16 = 1339;
 /// * `vite_proxy` - When set, where GET requests whose asset path begins with
 ///   `asset_prefix` are proxied to instead of being served from the asset API.
 ///   Vite websocket requests are also proxied.
+/// * `gateway_host` - Determines the origins that browsers use to reach the
+///   gateway and perm-gate. All other origins & hosts are rejected.
 ///
 /// # Returns
 ///
@@ -864,6 +923,7 @@ pub async fn launch_gateway(
     auth_token: Option<&str>,
     service_name: &str,
     vite_proxy: Option<ViteProxy>,
+    gateway_host: &GatewayHost,
 ) -> std::io::Result<(
     SocketAddr,
     SocketAddr,
@@ -883,38 +943,41 @@ pub async fn launch_gateway(
     let token = auth_token.map_or_else(generate_token, |t| t.to_string());
 
     // Main gateway listener
-    let mut port = 1339;
-    let listener = loop {
-        let addr = format!("127.0.0.1:{}", port);
-        match TcpListener::bind(&addr).await {
-            Ok(l) => break l,
-            Err(_) => port += 1,
-        }
-    };
+    let listener = bind_first_free(GATEWAY_PORTS).await?;
     let local_addr = listener.local_addr()?;
 
     // Permissions server on separate port (different origin!)
-    let mut perm_port = port + 100; // e.g., 1439
-    let perm_listener = loop {
-        let addr = format!("127.0.0.1:{}", perm_port);
-        match TcpListener::bind(&addr).await {
-            Ok(l) => break l,
-            Err(_) => perm_port += 1,
-        }
-    };
+    // Prefer the port that's paired with the gateway's (e.g. 1339 -> 1439).
+    let perm_listener = bind_first_free(
+        (local_addr.port()..=*GATEWAY_PORTS.end())
+            .chain(*GATEWAY_PORTS.start()..local_addr.port())
+            .map(|port| port + PERM_GATE_PORT_OFFSET),
+    )
+    .await?;
     let perm_addr = perm_listener.local_addr()?;
+
+    let public_origin = gateway_host.origin(service_name, local_addr.port());
+    let perm_gate_origin = gateway_host.origin(PERM_GATE_SERVICE_NAME, perm_addr.port());
 
     infoln!(
         io,
-        "Gateway listening on http://localhost:{} (HTTP + WebSocket)",
-        local_addr.port()
+        "Gateway listening on {} (HTTP + WebSocket)",
+        public_origin.mk_url("")
     );
+    if public_origin.is_public() {
+        infoln!(
+            io,
+            "Reverse proxy must route to 127.0.0.1:{} (gateway) and 127.0.0.1:{} (perm-gate)",
+            local_addr.port(),
+            perm_addr.port()
+        );
+    }
     infoln!(io, "Token: {}", token);
     let perm_gate_source = PermGateSource::from_env();
     infoln!(
         io,
-        "Perm-gate on http://localhost:{} (source: {})",
-        perm_addr.port(),
+        "Perm-gate on {} (source: {})",
+        perm_gate_origin.mk_url(""),
         perm_gate_source.as_str()
     );
 
@@ -1033,8 +1096,8 @@ pub async fn launch_gateway(
 
     let perm_request_map: PermRequestMap = Arc::new(Mutex::new(HashMap::new()));
     let asset_app_open_tokens: AssetAppOpenTokenMap = Arc::new(Mutex::new(HashMap::new()));
-    let launch_tokens = LaunchTokens::default();
-    let perm_gate_launch_tokens = LaunchTokens::default();
+    let launch_tokens = LaunchTokens::new(public_origin.clone());
+    let perm_gate_launch_tokens = LaunchTokens::new(perm_gate_origin.clone());
     let username_owned = username.map(|s| s.to_string());
     let config_path_override_owned = config_path_override.map(|s| s.to_string());
 
@@ -1046,8 +1109,8 @@ pub async fn launch_gateway(
             io: io.clone(),
             config_path_override: config_path_override_owned.clone(),
             db: db.clone(),
-            local_addr,
-            perm_gate_addr: perm_addr,
+            public_origin,
+            perm_gate_origin: perm_gate_origin.clone(),
             token: token.clone(),
             asset_blob_cache: asset_blob_cache.clone(),
             asset_keyring: asset_keyring.clone(),
@@ -1081,8 +1144,8 @@ pub async fn launch_gateway(
             io: io.clone(),
             config_path_override: config_path_override_owned,
             db: db.clone(),
-            local_addr: perm_addr,
-            perm_gate_addr: perm_addr,
+            public_origin: perm_gate_origin.clone(),
+            perm_gate_origin,
             token: generate_token(),
             asset_blob_cache: asset_blob_cache.clone(),
             asset_keyring: asset_keyring.clone(),
@@ -1127,8 +1190,8 @@ struct ListenerCtx {
     io: Io,
     config_path_override: Option<String>,
     db: Arc<Mutex<rusqlite::Connection>>,
-    local_addr: SocketAddr,
-    perm_gate_addr: SocketAddr,
+    public_origin: PublicOrigin,
+    perm_gate_origin: PublicOrigin,
     token: String,
     asset_blob_cache: Arc<AssetBlobCache>,
     asset_keyring: Arc<Mutex<crate::feature::asset_keyring::AssetKeyring>>,
@@ -1175,8 +1238,8 @@ fn spawn_accept_loop(listener: TcpListener, cancel: CancellationToken, ctx: List
                             ctx.config_path_override.as_deref(),
                             ctx.db.clone(),
                             stream,
-                            ctx.local_addr,
-                            ctx.perm_gate_addr,
+                            ctx.public_origin.clone(),
+                            ctx.perm_gate_origin.clone(),
                             &ctx.token,
                             ctx.asset_blob_cache.clone(),
                             ctx.asset_keyring.clone(),
@@ -1211,8 +1274,8 @@ async fn handle_connection(
     config_path_override: Option<&str>,
     db: Arc<Mutex<rusqlite::Connection>>,
     stream: tokio::net::TcpStream,
-    local_addr: SocketAddr,
-    perm_addr: SocketAddr,
+    public_origin: PublicOrigin,
+    perm_gate_origin: PublicOrigin,
     token: &str,
     asset_blob_cache: Arc<AssetBlobCache>,
     asset_keyring: Arc<Mutex<crate::feature::asset_keyring::AssetKeyring>>,
@@ -1261,8 +1324,8 @@ async fn handle_connection(
             config_path_override,
             db,
             stream,
-            &local_addr,
-            &perm_addr,
+            &public_origin,
+            &perm_gate_origin,
             token,
             api_client,
             asset_blob_cache,
@@ -1285,7 +1348,7 @@ async fn handle_connection(
         handle_http_connection(
             io,
             stream,
-            &local_addr,
+            &public_origin,
             token,
             api_client,
             asset_blob_cache,
@@ -1337,13 +1400,32 @@ async fn handle_vite_websocket_proxy(
     Ok(())
 }
 
+/// Relays messages between a client and a kernel.
+///
+/// The kernel does its own token authentication (first message from client).
+async fn proxy_websocket_to_kernel(
+    client_ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    kernel_port: u16,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (kernel_ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", kernel_port)).await?;
+    let (client_sink, client_stream) = client_ws.split();
+    let (kernel_sink, kernel_stream) = kernel_ws.split();
+    // Errors are ordinary disconnects.
+    tokio::select! {
+        _ = client_stream.forward(kernel_sink) => {}
+        _ = kernel_stream.forward(client_sink) => {}
+    }
+    Ok(())
+}
+
 async fn handle_websocket_connection(
     io: &Io,
     config_path_override: Option<&str>,
     db: Arc<Mutex<rusqlite::Connection>>,
     stream: tokio::net::TcpStream,
-    local_addr: &SocketAddr,
-    perm_addr: &SocketAddr,
+    public_origin: &PublicOrigin,
+    perm_gate_origin: &PublicOrigin,
     token: &str,
     api_client: HaiClient,
     asset_blob_cache: Arc<AssetBlobCache>,
@@ -1360,9 +1442,10 @@ async fn handle_websocket_connection(
     mode: &GatewayMode,
     asset_app_open_tokens: &AssetAppOpenTokenMap,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let cookie_name = auth_cookie_name(service_name, username, local_addr.port());
+    let cookie_name = auth_cookie_name(service_name, username, public_origin);
 
     let mut cookie_auth_valid = false;
+    let mut proxy_kernel_id: Option<String> = None;
 
     let callback = |req: &server::Request,
                     resp: server::Response|
@@ -1372,7 +1455,7 @@ async fn handle_websocket_connection(
             .get(http::header::ORIGIN)
             .and_then(|v| v.to_str().ok());
         match origin {
-            Some(o) if is_allowed_origin(local_addr, o) => {
+            Some(o) if is_allowed_origin(public_origin, o) => {
                 // Allow connections from the same origin (localhost)
             }
             None => {
@@ -1390,7 +1473,7 @@ async fn handle_websocket_connection(
             .get(http::header::HOST)
             .and_then(|v| v.to_str().ok());
         match host {
-            Some(h) if is_allowed_host(local_addr, h) => {
+            Some(h) if is_allowed_host(public_origin, h) => {
                 // Allow connections to the correct host
             }
             _ => {
@@ -1410,6 +1493,19 @@ async fn handle_websocket_connection(
             .filter_map(|kv| kv.trim().split_once('='))
             .any(|(k, v)| k == cookie_name && v == token);
 
+        // Special case: auth connection intended to proxy to kernel.
+        if let Some(kernel_id) = req.uri().path().strip_prefix(KERNEL_PATH_PREFIX) {
+            // Only the cookie is accepted to auth with the gateway because the
+            // first message over the websocket will be an auth message for the
+            // kernel (not the gateway).
+            if !cookie_auth_valid {
+                let mut err = server::ErrorResponse::new(Some("Unauthorized".into()));
+                *err.status_mut() = http::StatusCode::UNAUTHORIZED;
+                return Err(err);
+            }
+            proxy_kernel_id = Some(kernel_id.to_string());
+        }
+
         Ok(resp)
     };
 
@@ -1423,6 +1519,23 @@ async fn handle_websocket_connection(
             return Ok(());
         }
     };
+
+    // Special case: proxy to kernel
+    if let Some(kernel_id) = proxy_kernel_id {
+        let kernel_port = if check_access_async(&perm_ctxs, &AccessRequest::Kernel)
+            .await
+            .is_ok()
+        {
+            kernel_map.lock().await.get(&kernel_id).map(|h| h.port)
+        } else {
+            None
+        };
+        let Some(kernel_port) = kernel_port else {
+            let _ = ws_stream.close(None).await;
+            return Ok(());
+        };
+        return proxy_websocket_to_kernel(ws_stream, kernel_port).await;
+    }
 
     if !cookie_auth_valid {
         //
@@ -1536,7 +1649,8 @@ async fn handle_websocket_connection(
                                 io,
                                 config_path_override,
                                 db,
-                                perm_addr,
+                                public_origin,
+                                perm_gate_origin,
                                 asset_blob_cache,
                                 asset_keyring,
                                 api_client,
@@ -1625,7 +1739,7 @@ pub enum ClientMessageAuthResponse {
 async fn handle_http_connection(
     io: &Io,
     mut stream: tokio::net::TcpStream,
-    local_addr: &std::net::SocketAddr,
+    public_origin: &PublicOrigin,
     token: &str,
     api_client: HaiClient,
     asset_blob_cache: Arc<AssetBlobCache>,
@@ -1642,16 +1756,24 @@ async fn handle_http_connection(
     let mut buf_reader = BufReader::new(&mut stream);
 
     // Parse the HTTP request
-    let request = match HttpRequest::parse(&mut buf_reader, "localhost").await {
+    let mut request = match HttpRequest::parse(&mut buf_reader, "localhost").await {
         Some(req) => req,
         None => return Ok(()),
     };
+
+    // Unauthenticated requests are rejected by the handler without their body
+    // ever being buffered.
+    if is_authenticated(&request, public_origin, token, username, service_name)
+        && request.read_body(&mut buf_reader).await.is_none()
+    {
+        return Ok(());
+    }
 
     // Handle the HTTP request
     let response = handle_http_request(
         io,
         &request,
-        &local_addr,
+        &public_origin,
         &token,
         asset_blob_cache,
         asset_keyring,
@@ -1694,10 +1816,25 @@ fn folder_redirect_location(request_path: &str) -> String {
     format!("{}/{}", path, rest)
 }
 
+/// Checks token from multiple sources: cookie, bearer token, query param
+fn is_authenticated(
+    request: &HttpRequest,
+    public_origin: &PublicOrigin,
+    expected_token: &str,
+    username: Option<&str>,
+    service_name: &str,
+) -> bool {
+    request
+        .cookie(&auth_cookie_name(service_name, username, public_origin))
+        .or_else(|| request.bearer_token())
+        .or_else(|| request.query_param("token"))
+        .is_some_and(|token| token == expected_token)
+}
+
 async fn handle_http_request(
     io: &Io,
     request: &HttpRequest,
-    local_addr: &SocketAddr,
+    public_origin: &PublicOrigin,
     expected_token: &str,
     asset_blob_cache: Arc<AssetBlobCache>,
     asset_keyring: Arc<Mutex<crate::feature::asset_keyring::AssetKeyring>>,
@@ -1715,7 +1852,7 @@ async fn handle_http_request(
     let origin = request.header("Origin");
 
     let allowed_origin = origin.and_then(|o| {
-        if is_allowed_origin(local_addr, o) {
+        if is_allowed_origin(public_origin, o) {
             Some(o.to_string())
         } else {
             None
@@ -1728,15 +1865,20 @@ async fn handle_http_request(
     }
 
     if let Some(origin) = origin
-        && !is_allowed_origin(local_addr, origin)
+        && !is_allowed_origin(public_origin, origin)
     {
         return HttpResponse::forbidden();
     }
 
-    let host = request.header("Host");
-    if let Some(host) = host
-        && !is_allowed_host(local_addr, host)
-    {
+    let host_allowed = match request.header("Host") {
+        // Check if the Host header matches the expected public origin.
+        Some(host) => is_allowed_host(public_origin, host),
+        // If there isn't a host header, then it's okay to be a local
+        // non-browser client. However, even a non-browser client should have a
+        // host header if behind the reverse proxy.
+        None => !public_origin.is_public(),
+    };
+    if !host_allowed {
         return HttpResponse::forbidden();
     }
 
@@ -1754,33 +1896,24 @@ async fn handle_http_request(
         return match mode {
             GatewayMode::App { .. } => handle_launch(
                 request,
-                local_addr,
+                public_origin,
                 expected_token,
                 username,
                 service_name,
                 &launch_tokens,
-                &crate::feature::asset_app::get_asset_app_url(local_addr, service_name),
+                &crate::feature::asset_app::get_asset_app_url(public_origin, service_name),
             ),
             GatewayMode::PermGate(_) => with_perm_gate_security_headers(handle_launch(
                 request,
-                local_addr,
+                public_origin,
                 expected_token,
                 username,
                 service_name,
                 &launch_tokens,
-                &format!(
-                    "http://localhost:{}{}",
-                    local_addr.port(),
-                    PERM_GATE_ASSET_PREFIX
-                ),
+                &public_origin.mk_url(PERM_GATE_ASSET_PREFIX),
             )),
         };
     }
-
-    // Check token from multiple sources: cookie, bearer token, query param
-    let cookie_token = request.cookie(&auth_cookie_name(service_name, username, local_addr.port()));
-    let bearer_token = request.bearer_token();
-    let query_token = request.query_param("token");
 
     // Parse optional query params
     let rev_id: Option<String> = request.query_param("rev_id").map(|s| s.to_string());
@@ -1796,17 +1929,13 @@ async fn handle_http_request(
         .map(|v| v == "1")
         .unwrap_or(false);
 
-    let authenticated = if let Some(ct) = cookie_token {
-        ct == expected_token
-    } else if let Some(bt) = bearer_token {
-        bt == expected_token
-    } else if let Some(qt) = query_token {
-        qt == expected_token
-    } else {
-        false
-    };
-
-    if !authenticated {
+    if !is_authenticated(
+        request,
+        public_origin,
+        expected_token,
+        username,
+        service_name,
+    ) {
         return HttpResponse::unauthorized();
     }
 
@@ -1942,7 +2071,7 @@ async fn handle_http_request(
 /// been used so that re-opening a launch URL works.
 fn handle_launch(
     request: &HttpRequest,
-    local_addr: &SocketAddr,
+    public_origin: &PublicOrigin,
     expected_token: &str,
     username: Option<&str>,
     service_name: &str,
@@ -1960,7 +2089,7 @@ fn handle_launch(
         return HttpResponse::unauthorized();
     }
 
-    let has_cookie = request.cookie(&auth_cookie_name(service_name, username, local_addr.port()))
+    let has_cookie = request.cookie(&auth_cookie_name(service_name, username, public_origin))
         == Some(expected_token);
     let token_valid = request
         .query_param("token")
@@ -1990,7 +2119,7 @@ fn handle_launch(
         .with_cookie(HttpResponse::auth_cookie(
             username,
             service_name,
-            local_addr,
+            public_origin,
             expected_token,
         ));
     if has_cookie {
@@ -2033,12 +2162,12 @@ async fn get_asset_and_metadata_revision_with_head_optimization(
 }
 
 /// Check if the origin is allowed for CORS
-fn is_allowed_origin(local_addr: &SocketAddr, origin: &str) -> bool {
-    origin == format!("http://localhost:{}", local_addr.port())
+fn is_allowed_origin(public_origin: &PublicOrigin, origin: &str) -> bool {
+    public_origin.matches_origin(origin)
 }
 
-fn is_allowed_host(local_addr: &SocketAddr, host: &str) -> bool {
-    host == format!("localhost:{}", local_addr.port())
+fn is_allowed_host(public_origin: &PublicOrigin, host: &str) -> bool {
+    public_origin.matches_host(host)
 }
 
 /// Build CORS preflight response
@@ -2963,8 +3092,13 @@ struct ReplKernelSpawnArg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReplKernelSpawnResult {
     kernel_id: String,
+    /// Deprecated: Loopback port which only works for connections on this
+    /// machine. Replaced by `url` for supporting external connections.
     port: u16,
     token: String,
+    /// Websocket URL that reaches the kernel through this gateway. Requires the
+    /// gateway's auth cookie in addition to sending `token` to the kernel.
+    url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3328,7 +3462,8 @@ async fn handle_client_message(
     io: &Io,
     config_path_override: Option<&str>,
     db: Arc<Mutex<rusqlite::Connection>>,
-    perm_addr: &SocketAddr,
+    public_origin: &PublicOrigin,
+    perm_gate_origin: &PublicOrigin,
     asset_blob_cache: Arc<AssetBlobCache>,
     asset_keyring: Arc<Mutex<crate::feature::asset_keyring::AssetKeyring>>,
     api_client: &HaiClient,
@@ -3508,6 +3643,8 @@ async fn handle_client_message(
                         },
                     );
                     let result = ReplKernelSpawnResult {
+                        url: public_origin
+                            .mk_ws_url(&format!("{}{}", KERNEL_PATH_PREFIX, kernel_id)),
                         kernel_id,
                         port: ready.port,
                         token: ready.token.clone(),
@@ -4249,7 +4386,7 @@ async fn handle_client_message(
                 requested_perms: new_requested_perms,
                 keyring_need_unlock,
                 request_id: request_id.clone(),
-                url: perm_gate_request_url(perm_addr, perm_gate_launch_tokens, &request_id),
+                url: perm_gate_request_url(perm_gate_launch_tokens, &request_id),
             };
             drop(perm_ctxs_guard);
             send_response::<ReplPermRequestResult, ()>(ws_sink, mid, Ok(perm_req_result), false)
@@ -4308,11 +4445,7 @@ async fn handle_client_message(
             };
 
             let result = ReplOpenWithResult {
-                url: format!(
-                    "http://localhost:{}/open?token={}",
-                    perm_addr.port(),
-                    open_token
-                ),
+                url: perm_gate_origin.mk_url(&format!("/open?token={}", open_token)),
             };
             send_response::<ReplOpenWithResult, ()>(ws_sink, mid, Ok(result), false).await;
         }
@@ -5513,14 +5646,10 @@ fn perm_gate_default_perms() -> Vec<PermCtx> {
 /// The URL is given to the requesting app, which could use the launch token
 /// itself. That only yields a cookie that's HttpOnly and never in the response
 /// body, so neither the app's JS nor a kernel's `/http-get` can read it.
-fn perm_gate_request_url(
-    perm_gate_addr: &SocketAddr,
-    perm_gate_launch_tokens: &LaunchTokens,
-    request_id: &str,
-) -> String {
+fn perm_gate_request_url(perm_gate_launch_tokens: &LaunchTokens, request_id: &str) -> String {
     format!(
         "{}#request_id={}",
-        perm_gate_launch_tokens.mint_url(perm_gate_addr, PERM_REQUEST_TTL),
+        perm_gate_launch_tokens.mint_url(PERM_REQUEST_TTL),
         request_id
     )
 }

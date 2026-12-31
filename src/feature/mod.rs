@@ -9,6 +9,7 @@ pub mod cmd_completer;
 pub mod config_sync;
 pub mod daemon;
 pub mod gateway;
+pub mod gateway_origin;
 pub mod haibot;
 pub mod haivar;
 pub mod html_tool;

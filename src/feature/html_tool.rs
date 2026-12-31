@@ -85,6 +85,11 @@ pub fn extract_html_from_fn_arg(arg: &str) -> Result<String, Box<dyn std::error:
 pub type Client = UnboundedSender<Message>;
 pub type Clients = Arc<Mutex<Vec<Client>>>;
 
+/// These pages are served without authentication, so the port must be outside
+/// of the gateway & perm-gate ranges that a reverse proxy may expose (see
+/// `HAI_GATEWAY_HOST`).
+const HTML_BASE_PORT: u16 = crate::feature::kernel::KERNEL_BASE_PORT + 200;
+
 /// Serves the HTML output file and its hot-reload websocket on one port:
 ///
 /// - `GET /` returns the current contents of `html_path`.
@@ -92,7 +97,7 @@ pub type Clients = Arc<Mutex<Vec<Client>>>;
 pub async fn html_output_server(
     html_path: PathBuf,
 ) -> std::io::Result<(SocketAddr, Clients, CancellationToken)> {
-    let mut port = 1339;
+    let mut port = HTML_BASE_PORT;
     let listener = loop {
         let addr = format!("127.0.0.1:{}", port);
         match TcpListener::bind(&addr).await {

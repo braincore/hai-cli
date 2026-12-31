@@ -9,11 +9,15 @@
 //! non-browser requests are those that originate from asset-app kernels.
 //! Without a guard, an asset-app can have its kernel request data from another
 //! app's gateway.
+//!
+//! If `HAI_GATEWAY_HOST` is set, gateways are also reachable via their public
+//! hostnames, so those are treated as local too.
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use crate::feature::gateway_origin::GatewayHost;
 
 const MAX_REDIRECTS: usize = 10;
 const DENIED_MSG: &str = "access denied: local addresses require unrestricted access";
@@ -71,7 +75,10 @@ fn is_local_url(url: &reqwest::Url) -> bool {
         return is_local_ip(ip);
     }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "localhost" || host.ends_with(".localhost")
+    host == "localhost"
+        || host.ends_with(".localhost")
+        // If malformed, no gateway can be launched so there's nothing to guard.
+        || GatewayHost::from_env().is_ok_and(|gateway_host| gateway_host.is_proxied_host(&host))
 }
 
 /// Resolver that filters out local addrs from the standard system resolver.
